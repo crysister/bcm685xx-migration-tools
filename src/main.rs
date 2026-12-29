@@ -17,7 +17,7 @@ mod linux_app {
     use tokio::io::AsyncReadExt;
     use tokio_util::io::ReaderStream;
 
-    use bcm685xx_migration_tools::{display, image, install, mtd, ubi};
+    use bcm685xx_migration_tools::{display, hash, image, install, mtd, ubi, uenv};
 
     const INDEX_HTML: &str = include_str!("index.html");
     const MAX_UPLOAD_SIZE: usize = image::MAX_UBOOT_SIZE + 512 * 1024;
@@ -53,6 +53,21 @@ mod linux_app {
         DryRun(Option<PathBuf>),
         Install { path: PathBuf, no_reboot: bool },
         Uninstall,
+        InstallHg {
+            uboot: PathBuf,
+            openwrt: PathBuf,
+            factory: PathBuf,
+            remove_b: bool,
+        },
+        ActivateHg,
+        BootOnceHg { reboot: bool },
+        MigrateHgNames,
+        InstallHgStage1 {
+            uboot: PathBuf,
+            openwrt: PathBuf,
+            factory: PathBuf,
+        },
+        GenFinalLoader { input: PathBuf, output: PathBuf },
     }
 
     fn build_identity() -> String {
@@ -440,7 +455,7 @@ mod linux_app {
             return json_message(
                 StatusCode::BAD_REQUEST,
                 false,
-                "Select u-boot-tewa-dualboot.bin first",
+                "Select u-boot.bin first",
             );
         };
         if BUSY
@@ -544,6 +559,16 @@ mod linux_app {
         let mut uninstall = false;
         let mut install_path: Option<PathBuf> = None;
         let mut no_reboot = false;
+        let mut install_hg_uboot: Option<PathBuf> = None;
+        let mut openwrt_path: Option<PathBuf> = None;
+        let mut factory_path: Option<PathBuf> = None;
+        let mut remove_b = false;
+        let mut activate_hg = false;
+        let mut boot_once_hg = false;
+        let mut migrate_hg_names = false;
+        let mut install_hg_stage1 = false;
+        let mut gen_final_loader = false;
+        let mut loader_out: Option<PathBuf> = None;
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -563,6 +588,36 @@ mod linux_app {
                 }
                 "--uninstall" => uninstall = true,
                 "--no-reboot" => no_reboot = true,
+                "--install-hg" => {
+                    let p = args.next().ok_or("--install-hg requires <u-boot.bin>")?;
+                    install_hg_uboot = Some(PathBuf::from(p));
+                }
+                "--openwrt" => {
+                    let p = args.next().ok_or("--openwrt requires <sysupgrade.itb>")?;
+                    openwrt_path = Some(PathBuf::from(p));
+                }
+                "--factory" => {
+                    let p = args.next().ok_or("--factory requires <factory.bin>")?;
+                    factory_path = Some(PathBuf::from(p));
+                }
+                "--remove-redundant-b" => remove_b = true,
+                "--activate-hg" => activate_hg = true,
+                "--boot-once-hg" => boot_once_hg = true,
+                "--migrate-hg-names" => migrate_hg_names = true,
+                "--install-hg-stage1" => {
+                    let p = args.next().ok_or("--install-hg-stage1 requires <u-boot.bin>")?;
+                    install_hg_stage1 = true;
+                    install_hg_uboot = Some(PathBuf::from(p));
+                }
+                "--gen-final-loader" => {
+                    let p = args.next().ok_or("--gen-final-loader requires <loader.bin>")?;
+                    gen_final_loader = true;
+                    install_path = Some(PathBuf::from(p));
+                }
+                "--loader-out" => {
+                    let p = args.next().ok_or("--loader-out requires <path>")?;
+                    loader_out = Some(PathBuf::from(p));
+                }
                 "--version" | "-V" => {
                     println!("{}", build_identity());
                     std::process::exit(0);
@@ -576,6 +631,14 @@ mod linux_app {
                          --install <u-boot.bin> perform Phase A (UBI) + Phase B (PEB 5 -> PEB 2)\n  \
                          --uninstall            restore stock bootcmd in PEB 5 -> PEB 2\n  \
                          --no-reboot            do not reboot after --install\n  \
+                         --install-hg <u-boot.bin> --openwrt <itb> --factory <bin> [--remove-redundant-b]\n  \
+                         --activate-hg          allow HG5382A3 U-Boot chain (mode=0)\n  \
+                         --boot-once-hg         one-shot trial boot into OpenWrt\n  \
+                         --migrate-hg-names     rename legacy tewa_* names to hg5382a3_*\n  \
+                         --install-hg-stage1 <u-boot.bin> --openwrt <itb> --factory <bin>\n  \
+                                                stage 1 under OEM Linux (keep stock mtdparts)\n  \
+                         --gen-final-loader <loader.bin> --loader-out <out>\n  \
+                                                produce 2 MiB loader with 253 MiB mtdparts\n  \
                          --version              print version and build stamp"
                     );
                     std::process::exit(0);
@@ -598,6 +661,31 @@ mod linux_app {
                 return Err("--uninstall cannot be combined with --install".to_string());
             }
             return Ok(Command::Uninstall);
+        }
+        if install_hg_stage1 {
+            let uboot = install_hg_uboot.ok_or("--install-hg-stage1 requires <u-boot.bin>")?;
+            let openwrt = openwrt_path.ok_or("--install-hg-stage1 requires --openwrt <sysupgrade.itb>")?;
+            let factory = factory_path.ok_or("--install-hg-stage1 requires --factory <factory.bin>")?;
+            return Ok(Command::InstallHgStage1 { uboot, openwrt, factory });
+        }
+        if gen_final_loader {
+            let input = install_path.ok_or("--gen-final-loader requires <loader.bin>")?;
+            let output = loader_out.ok_or("--gen-final-loader requires --loader-out <path>")?;
+            return Ok(Command::GenFinalLoader { input, output });
+        }
+        if let Some(uboot) = install_hg_uboot {
+            let openwrt = openwrt_path.ok_or("--install-hg requires --openwrt <sysupgrade.itb>")?;
+            let factory = factory_path.ok_or("--install-hg requires --factory <factory.bin>")?;
+            return Ok(Command::InstallHg { uboot, openwrt, factory, remove_b });
+        }
+        if activate_hg {
+            return Ok(Command::ActivateHg);
+        }
+        if boot_once_hg {
+            return Ok(Command::BootOnceHg { reboot: !no_reboot });
+        }
+        if migrate_hg_names {
+            return Ok(Command::MigrateHgNames);
         }
         if let Some(path) = install_path {
             return Ok(Command::Install { path, no_reboot });
@@ -639,6 +727,42 @@ mod linux_app {
                 }
                 Ok(())
             }
+            Command::InstallHg { uboot, openwrt, factory, remove_b } => {
+                let u_data = std::fs::read(&uboot).map_err(|e| format!("Reading {} failed: {e}", uboot.display()))?;
+                let o_data = std::fs::read(&openwrt).map_err(|e| format!("Reading {} failed: {e}", openwrt.display()))?;
+                let f_data = std::fs::read(&factory).map_err(|e| format!("Reading {} failed: {e}", factory.display()))?;
+                println!("{}", install::install_hg(&u_data, &o_data, &f_data, remove_b)?);
+                Ok(())
+            }
+            Command::BootOnceHg { reboot } => {
+                println!("{}", install::boot_once_hg(reboot)?);
+                Ok(())
+            }
+            Command::ActivateHg => {
+                println!("{}", install::activate_hg()?);
+                Ok(())
+            }
+            Command::MigrateHgNames => {
+                println!("{}", install::migrate_hg_names()?);
+                Ok(())
+            }
+            Command::InstallHgStage1 { uboot, openwrt, factory } => {
+                let u_data = std::fs::read(&uboot).map_err(|e| format!("Reading {} failed: {e}", uboot.display()))?;
+                let o_data = std::fs::read(&openwrt).map_err(|e| format!("Reading {} failed: {e}", openwrt.display()))?;
+                let f_data = std::fs::read(&factory).map_err(|e| format!("Reading {} failed: {e}", factory.display()))?;
+                println!("{}", install::install_hg_stage1(&u_data, &o_data, &f_data)?);
+                Ok(())
+            }
+            Command::GenFinalLoader { input, output } => {
+                let loader = std::fs::read(&input).map_err(|e| format!("Reading {} failed: {e}", input.display()))?;
+                let (out, plan) = uenv::plan_final_loader(&loader)?;
+                std::fs::write(&output, &out).map_err(|e| format!("Writing {} failed: {e}", output.display()))?;
+                println!("final loader written to {} ({} bytes, active {} B)", output.display(), out.len(), plan.new_active_bytes);
+                println!("  bootcmd: \"{}\" -> \"{}\"", plan.old_bootcmd, plan.new_bootcmd);
+                println!("  mtdparts: {}", uenv::HG_MTDPARTS);
+                println!("  sha256: {}", hash::sha256_hex(&out));
+                Ok(())
+            }
             Command::Uninstall => {
                 let report = install::uninstall()?;
                 println!("{}", report.message);
@@ -661,7 +785,7 @@ mod linux_app {
                     .route("/api/reboot", post(api_reboot))
                     .layer(DefaultBodyLimit::max(MAX_UPLOAD_SIZE));
                 let listener = tokio::net::TcpListener::bind(&listen).await?;
-                println!("TEWA-1108V migration tools listening on http://{listen}");
+                println!("BCM685xx migration tools listening on http://{listen}");
                 axum::serve(listener, app).await?;
                 Ok(())
             }

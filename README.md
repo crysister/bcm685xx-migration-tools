@@ -20,6 +20,27 @@ binary with **zero proprietary blobs, zero `.ko` modules, and zero prebuilt U-Bo
     - `--no-reboot` — skip automatic reboot after `--install`.
     - `--listen <addr:port>` — override HTTP bind address (default `0.0.0.0:3333`).
 
+## TEWA-1108V-style layout for FiberHome HG5382A3
+
+`--install-hg <u-boot.bin> --openwrt <sysupgrade.itb> --factory <factory.bin>`
+performs a clean rebuild:
+
+1. Erases the OEM `ipg` (87 MiB UBI) and raw `factory` (2 MiB JFFS2) MTD
+   partitions to 0xFF so the `image` UBI partition (DTS: `0x200000..0xff00000`,
+   253 MiB) grows over them on the next boot without `ubiformat`.
+2. Removes the OEM OS volumes `rootfs1`/`rootfs2`/`felix1`/`felix2`; the FLD
+   boot chain (`metadata1/2`, `bootfs1/2`) is kept.
+3. Creates `hg5382a3_uboot`, `hg5382a3_mode`, `hg5382a3_env`, `hg5382a3_env_r`,
+   `owrt`, `factory`, and `rootfs_data` (all remaining PEBs, seeded with an
+   embedded empty UBIFS image for the overlay).
+4. Rewrites the loader uEnv (PEB 5 then PEB 2) to `bootcmd=run hg5382a3_chain`
+   and the TEWA-style `mtdparts=brcmnand.0:2097152(loader),265289728@2097152(image),1048576@267386880(rsvd)`.
+   The trailing dummy `rsvd` partition (reserved last 1 MiB, holds the NAND BBT)
+   keeps the comma count at 2 (>1): the stock OEM U-Boot's hard-coded mtdparts
+   rebuild (`0x100a1c0`) then early-returns instead of rebuilding the 164 MiB
+   4-partition layout, so even the OEM U-Boot's `ubi part image` view is the
+   full 253 MiB / 2024 PEBs (no 1312-PEB volume-table limit).
+
 ## Safety Guarantees
 
 - **Strict UBI isolation (`vol_id >= 20`)**: stock volumes `0..18` are never modified, renamed, or deleted.

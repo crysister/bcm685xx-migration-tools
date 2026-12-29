@@ -104,7 +104,7 @@
     <h2 id="s3-title" data-t="doneTitle">Migration complete</h2>
     <p class="okbox" id="done-summary" data-t="doneHint">Dual-boot U-Boot is installed and verified. Reboot to enter the Web recovery UI at http://192.168.1.1/ (DHCP pool 192.168.1.100&ndash;199).</p>
     <dl class="kv" id="result-kv" hidden>
-      <dt data-t="kvUboot">tewa_uboot</dt><dd class="mono" id="res-uboot"></dd>
+      <dt data-t="kvUboot">persistent U-Boot volume</dt><dd class="mono" id="res-uboot"></dd>
       <dt data-t="kvUbootSha">U-Boot SHA-256</dt><dd class="mono" id="res-uboot-sha"></dd>
       <dt data-t="kvVols">UBI volumes</dt><dd class="mono" id="res-vols"></dd>
       <dt data-t="kvCrc">loader uEnv CRC</dt><dd class="mono" id="res-crc"></dd>
@@ -163,7 +163,7 @@ const words = {
     preFlash: 'Download the pre-flash 2 MiB loader backup',
     doneTitle: 'Migration complete',
     doneHint: 'Dual-boot U-Boot is installed and verified. Reboot to enter the Web recovery UI at http://192.168.1.1/ (DHCP pool 192.168.1.100–199).',
-    kvUboot: 'tewa_uboot',
+    kvUboot: 'persistent U-Boot volume',
     kvUbootSha: 'U-Boot SHA-256',
     kvVols: 'UBI volumes',
     kvCrc: 'loader uEnv CRC',
@@ -217,7 +217,7 @@ const words = {
     preFlash: '下载刷写前 2 MiB loader 备份',
     doneTitle: '迁移完成',
     doneHint: '双启动 U-Boot 已写入并校验通过。重启后请访问 http://192.168.1.1/（DHCP 地址池 192.168.1.100–199）。',
-    kvUboot: 'tewa_uboot',
+    kvUboot: 'persistent U-Boot volume',
     kvUbootSha: 'U-Boot SHA-256',
     kvVols: 'UBI 卷 ID',
     kvCrc: 'loader uEnv CRC',
@@ -347,7 +347,7 @@ form.addEventListener('submit', async event => {
       doneSummary.textContent = data.message;
       document.querySelector('#res-uboot').textContent = `vol ${data.uboot_vol_id} (${data.uboot_reserved_pebs} PEBs, ${data.uboot_size} B)`;
       document.querySelector('#res-uboot-sha').textContent = data.uboot_sha256;
-      document.querySelector('#res-vols').textContent = `tewa_uboot=${data.uboot_vol_id}, tewa_mode=${data.mode_vol_id}, tewa_env=${data.env_vol_id}, tewa_env_r=${data.env_r_vol_id}`;
+      const pfx=data.name_prefix||'tewa';document.querySelector('#res-vols').textContent = `${pfx}_uboot=${data.uboot_vol_id}, ${pfx}_mode=${data.mode_vol_id}, ${pfx}_env=${data.env_vol_id}, ${pfx}_env_r=${data.env_r_vol_id}`;
       document.querySelector('#res-crc').textContent = `${data.old_uenv_crc} -> ${data.new_uenv_crc} (${data.new_uenv_active_bytes} B)`;
       document.querySelector('#res-backup').textContent = `${data.backup_path} (${data.backup_sha256})`;
       resultKv.hidden = false;

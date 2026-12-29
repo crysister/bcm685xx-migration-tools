@@ -132,7 +132,7 @@ fn patches_real_loader_preserves_siblings_and_round_trips_uninstall() {
     let mut expected_kv = b"ethaddr=".to_vec();
     expected_kv.extend_from_slice(&trimmed_eth);
     expected_kv.push(0);
-    let env_seed = uenv::encode_tewa_redundant_env(&plan.base_env, 1).unwrap();
+    let env_seed = uenv::encode_redundant_env(&plan.base_env, 1, &bcm685xx_migration_tools::ubi::PersistNames::tewa()).unwrap();
     let seed_crc = u32::from_le_bytes(env_seed[0..4].try_into().unwrap());
     assert_eq!(seed_crc, hash::crc32(&env_seed[5..]));
     assert!(
