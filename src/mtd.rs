@@ -303,6 +303,25 @@ impl MtdDevice {
         }
     }
 
+    /// Erase every eraseblock of the partition (used to turn the old
+    /// ipg / raw factory regions into 0xFF so UBI can grow over them).
+    pub fn erase_all(&self, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
+        let size = self.partition.size;
+        let eb = self.erase_size;
+        let mut off = 0u64;
+        while off < size {
+            if self.is_bad(off)? {
+                off += eb;
+                progress(off.min(size), size);
+                continue;
+            }
+            self.erase(off)?;
+            off += eb;
+            progress(off.min(size), size);
+        }
+        Ok(())
+    }
+
     pub fn check_eraseblock_good(&self, offset: u64) -> Result<(), String> {
         match self.is_bad(offset) {
             Ok(false) => Ok(()),

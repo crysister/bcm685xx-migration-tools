@@ -30,6 +30,39 @@ pub const VOL_NAME_TEWA_MODE: &str = "tewa_mode";
 pub const VOL_NAME_TEWA_ENV: &str = "tewa_env";
 pub const VOL_NAME_TEWA_ENV_R: &str = "tewa_env_r";
 
+/// Name prefix used by the board's U-Boot (see U-Boot CONFIG_BCM685XX_NAME_PREFIX).
+/// The TEWA-1108V board uses "tewa", the FiberHome HG5382A3 uses "hg5382a3".
+pub const PREFIX_TEWA: &str = "tewa";
+pub const PREFIX_HG5382A3: &str = "hg5382a3";
+
+/// Board-specific persistent UBI volume names derived from a name prefix.
+#[derive(Debug, Clone)]
+pub struct PersistNames {
+    pub prefix: String,
+    pub uboot: String,
+    pub uboot_new: String,
+    pub uboot_old: String,
+    pub mode: String,
+    pub env: String,
+    pub env_r: String,
+}
+
+impl PersistNames {
+    pub fn new(prefix: &str) -> Self {
+        Self {
+            prefix: prefix.to_string(),
+            uboot: format!("{prefix}_uboot"),
+            uboot_new: format!("{prefix}_uboot.new"),
+            uboot_old: format!("{prefix}_uboot.old"),
+            mode: format!("{prefix}_mode"),
+            env: format!("{prefix}_env"),
+            env_r: format!("{prefix}_env_r"),
+        }
+    }
+    pub fn tewa() -> Self { Self::new(PREFIX_TEWA) }
+    pub fn hg5382a3() -> Self { Self::new(PREFIX_HG5382A3) }
+}
+
 pub const STOCK_BACKUP_VOL_NAMES: &[&str] = &["bob", "data", "rootfs2", "frwk2"];
 pub const RESERVED_STOCK_VOL_NAMES: &[&str] = &[
     "apps",
@@ -192,7 +225,8 @@ pub fn discover_ubi0() -> Result<(UbiInfo, Vec<UbiVolume>), String> {
         return Err(format!("{UBI_SYSFS_DIR} not found; is ubi0 attached?"));
     }
     let leb_size = read_sysfs_u64(base, "leb_size")
-        .map_err(|e| format!("Reading ubi0 leb_size failed: {e}"))?;
+        .or_else(|_| read_sysfs_u64(base, "eraseblock_size"))
+        .map_err(|e| format!("Reading ubi0 leb_size/eraseblock_size failed: {e}"))?;
     let avail_eraseblocks = read_sysfs_u64(base, "avail_eraseblocks")
         .map_err(|e| format!("Reading ubi0 avail_eraseblocks failed: {e}"))?;
     let total_eraseblocks = read_sysfs_u64(base, "total_eraseblocks")
@@ -331,8 +365,22 @@ fn mkvol(ctrl: &File, vol_id: i32, bytes: i64, static_vol: bool, name: &str) -> 
 }
 
 fn rmvol(ctrl: &File, vol_id: i32, name: &str) -> Result<(), String> {
-    assert_safe_vol_id(vol_id, "UBI_IOCRMVOL")?;
-    assert_safe_vol_name(name)?;
+    rmvol_impl(ctrl, vol_id, name, false)
+}
+
+fn rmvol_allow_verified_hg_bset(ctrl: &File, vol_id: i32, name: &str) -> Result<(), String> {
+    // Only exact redundant B-set slots validated by caller (SHA-256 match with A).
+    if !matches!((name, vol_id), ("bootfs2", 5) | ("felix2", 8)) {
+        return Err(format!("Refusing non-B-set removal {name} on vol_id {vol_id}"));
+    }
+    rmvol_impl(ctrl, vol_id, name, true)
+}
+
+fn rmvol_impl(ctrl: &File, vol_id: i32, name: &str, allow_low: bool) -> Result<(), String> {
+    if !allow_low {
+        assert_safe_vol_id(vol_id, "UBI_IOCRMVOL")?;
+        assert_safe_vol_name(name)?;
+    }
     let cmd = iow(UBI_IOC_MAGIC, 1, std::mem::size_of::<i32>());
     let rc = unsafe { libc::ioctl(ctrl.as_raw_fd(), cmd, &vol_id) };
     if rc < 0 {
@@ -383,6 +431,49 @@ fn wait_for_vol_node(vol_id: i32) -> Result<PathBuf, String> {
     ))
 }
 
+/// Detach a UBI device (UBI_IOCDET on /dev/ubi_ctrl) so its MTD can be erased.
+pub fn detach_ubi(ubi_num: i32) -> Result<(), String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ubi_ctrl")
+        .map_err(|e| format!("Opening /dev/ubi_ctrl failed: {e}"))?;
+    let mut num = ubi_num;
+    // UBI_IOCDET = _IOW('o', 65, __s32)
+    let cmd = iow(UBI_IOC_MAGIC, 65, std::mem::size_of::<i32>());
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), cmd, &mut num) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        // ENODEV/EINVAL means it was not attached -> fine
+        if err.raw_os_error() == Some(libc::ENODEV)
+            || err.raw_os_error() == Some(libc::EINVAL)
+        {
+            return Ok(());
+        }
+        return Err(format!("UBI_IOCDET(ubi{ubi_num}) failed: {err}"));
+    }
+    Ok(())
+}
+
+/// Public wrapper: rename a single UBI volume (UBI_IOCRNVOL).
+pub fn rename_volume(vol_id: i32, new_name: &str) -> Result<(), String> {
+    let ctrl = open_ubi_ctrl()?;
+    rnvol(&ctrl, &[(vol_id, new_name)])
+}
+
+/// Read the first `len` bytes of a UBI volume char device.
+pub fn read_volume(vol_id: i32, len: usize) -> Result<Vec<u8>, String> {
+    let path = format!("/dev/ubi0_{vol_id}");
+    let mut f = File::open(&path).map_err(|e| format!("Opening {path} failed: {e}"))?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).map_err(|e| format!("Reading {path} failed: {e}"))?;
+    Ok(buf)
+}
+
+pub fn vol_update_and_verify_pub(vol_id: i32, name: &str, data: &[u8]) -> Result<String, String> {
+    vol_update_and_verify(vol_id, name, data)
+}
+
 fn vol_update_and_verify(vol_id: i32, name: &str, data: &[u8]) -> Result<String, String> {
     assert_safe_vol_id(vol_id, "UBI_IOCVOLUP")?;
     assert_safe_vol_name(name)?;
@@ -419,6 +510,255 @@ fn vol_update_and_verify(vol_id: i32, name: &str, data: &[u8]) -> Result<String,
     Ok(actual_sha)
 }
 
+/// OEM OS volumes that are removed during the TEWA-1108V-style clean rebuild.
+/// The FLD boot chain (`metadata1/2`, `bootfs1`, `bootfs2`) is never touched.
+pub const HG_OEM_OS_VOLUMES: &[(&str, i32)] = &[
+    ("rootfs1", 4),
+    ("rootfs2", 6),
+    ("felix1", 7),
+    ("felix2", 8),
+];
+
+fn rmvol_allow_hg_oem_os(ctrl: &File, vol_id: i32, name: &str) -> Result<(), String> {
+    if !HG_OEM_OS_VOLUMES
+        .iter()
+        .any(|(n, id)| *n == name && *id == vol_id)
+    {
+        return Err(format!(
+            "Refusing to remove {name} on vol_id {vol_id}: not a known HG5382A3 OEM OS volume"
+        ));
+    }
+    rmvol_impl(ctrl, vol_id, name, true)
+}
+
+/// Remove the OEM Linux/app volumes on ubi0 (`rootfs1`, `rootfs2`, `felix1`,
+/// `felix2`), keeping the FLD boot chain intact.  No-op for missing volumes.
+pub fn remove_hg_oem_os_volumes() -> Result<Vec<String>, String> {
+    let ctrl = open_ubi_ctrl()?;
+    let mut removed = Vec::new();
+    for (name, id) in HG_OEM_OS_VOLUMES {
+        let (_, vols) = discover_ubi0()?;
+        if let Some(v) = vols.iter().find(|v| v.name == *name && v.vol_id == *id).cloned() {
+            ensure_vol_not_mounted(name)?;
+            rmvol_allow_hg_oem_os(&ctrl, v.vol_id, name)?;
+            removed.push(format!("{name}(vol_id={})", v.vol_id));
+        }
+    }
+    Ok(removed)
+}
+
+/// Removes the OEM OS volumes that are neither mounted nor in use right now.
+/// On the running OEM Linux this is only `rootfs2` (vol 6) and `felix2`
+/// (vol 8); `rootfs1` (6) and `felix1` (7) hold the live rootfs/preset blocks
+/// and can only be removed after the switch to the new U-Boot.
+pub fn remove_unmounted_hg_oem_os_volumes() -> Result<Vec<String>, String> {
+    let ctrl = open_ubi_ctrl()?;
+    let mut removed = Vec::new();
+    for (name, id) in HG_OEM_OS_VOLUMES {
+        let (_, vols) = discover_ubi0()?;
+        if let Some(v) = vols.iter().find(|v| v.name == *name && v.vol_id == *id).cloned() {
+            // Skip volumes that are currently mounted (rootfs1 / felix1 while OEM runs).
+            // They may be mounted either via ubiblock (`/dev/ubiblock0_<id>`,
+            // overlay squashfs) or directly (`ubi0:<name>`).
+            let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+            let needle = format!("ubi0:{name} ");
+            let blk = format!("/dev/ubiblock0_{}", v.vol_id);
+            if mounts.lines().any(|l| l.starts_with(&needle) || l.starts_with(&blk)) {
+                continue;
+            }
+            // A ubiblock device may exist (e.g. ubiblock0_6 for rootfs2); detach it
+            // before removing the volume, otherwise rmvol fails with EBUSY.
+            let ubiblk = format!("/dev/ubiblock0_{}", v.vol_id);
+            if Path::new(&ubiblk).exists() {
+                let st = std::process::Command::new("/bin/ubiblock")
+                    .args(["-r", &format!("/dev/ubi0_{}", v.vol_id)])
+                    .status();
+                match st {
+                    Ok(s) if s.success() => {}
+                    other => {
+                        return Err(format!(
+                            "ubiblock -r failed for '{name}' ({other:?}); refusing to remove"
+                        ));
+                    }
+                }
+            }
+            rmvol_allow_hg_oem_os(&ctrl, v.vol_id, name)?;
+            removed.push(format!("{name}(vol_id={})", v.vol_id));
+        }
+    }
+    Ok(removed)
+}
+
+/// Create the `rootfs_data` dynamic overlay volume using all remaining PEBs and
+/// write an embedded empty UBIFS image so first boot has a working overlay.
+pub fn install_rootfs_data_volume() -> Result<(i32, u64), String> {
+    const UBIFS_IMG: &[u8] = include_bytes!("rootfs_data.ubifs");
+    let ctrl = open_ubi_ctrl()?;
+    let (info, volumes) = discover_ubi0()?;
+    let leb = info.leb_size;
+
+    // Remove an existing old rootfs_data (may be on a low vol_id).
+    if let Some(old) = volumes.iter().find(|v| v.name == "rootfs_data").cloned() {
+        ensure_vol_not_mounted("rootfs_data")?;
+        rmvol_impl(&ctrl, old.vol_id, "rootfs_data", true)?;
+    }
+
+    let (info, volumes) = discover_ubi0()?;
+    if info.avail_eraseblocks == 0 {
+        return Err("No free PEBs left for rootfs_data".into());
+    }
+    let pebs = info.avail_eraseblocks;
+    let vol_id = choose_free_vol_id(&volumes, 25, 20)?;
+    mkvol(&ctrl, vol_id, (pebs * leb) as i64, false, "rootfs_data")?;
+    vol_update_and_verify(vol_id, "rootfs_data", UBIFS_IMG)?;
+    Ok((vol_id, pebs))
+}
+
+/// HG5382A3 redundant B-set volumes on `image` (ubi0):
+///   bootfs2 (vol 5), rootfs2 (vol 6), felix2 (vol 8).
+/// These are byte-identical to bootfs1/rootfs1/felix1 (verified by backup MD5s)
+/// and unused by the running rootfs1 OS. NEVER touch bootfs1/rootfs1/felix1,
+/// metadata1/2, Apps/data (in `ipg` / ubi1).
+pub const HG_REDUNDANT_B_VOLUMES: &[&str] = &["bootfs2", "felix2"];
+
+fn ensure_vol_not_mounted(name: &str) -> Result<(), String> {
+    let mounts = fs::read_to_string("/proc/mounts")
+        .map_err(|e| format!("Reading /proc/mounts failed: {e}"))?;
+    let needle = format!("ubi0:{name} ");
+    if mounts.lines().any(|l| l.starts_with(&needle)) {
+        return Err(format!("Refusing: volume '{name}' is currently mounted in /proc/mounts"));
+    }
+    Ok(())
+}
+
+pub fn reclaim_hg_redundant_b_pebs() -> Result<(Vec<String>, u64), String> {
+    // Require system image mtd2 ("image") and not "ipg" (ubi1).
+    let (_, vols0) = discover_ubi0()?;
+    let has_running_root = vols0.iter().any(|v| v.name == "rootfs1");
+    if !has_running_root {
+        return Err("ubi0 does not contain rootfs1 (not the expected HG image layout)".into());
+    }
+    for name in HG_REDUNDANT_B_VOLUMES {
+        ensure_vol_not_mounted(name)?;
+    }
+
+    let ctrl = open_ubi_ctrl()?;
+    let mut removed = Vec::new();
+    for name in HG_REDUNDANT_B_VOLUMES {
+        let (_, vols_now) = discover_ubi0()?;
+        if let Some(v) = vols_now.iter().find(|v| v.name == *name).cloned() {
+            // Refuse non-standard vol_ids (<20) UNLESS they are the exact standard B-set slots (5, 6, 8).
+            let standard_slot = matches!((name.to_string().as_str(), v.vol_id), ("bootfs2", 5) | ("felix2", 8));
+            if !standard_slot && v.vol_id < MIN_CUSTOM_VOL_ID {
+                return Err(format!(
+                    "Refusing to remove '{name}' at unexpected non-custom vol_id {} (expected slots 5/6/8)",
+                    v.vol_id
+                ));
+            }
+            // Tear down ubiblock device if one exists for this volume (e.g. ubiblock0_6).
+            let ubiblk = format!("/dev/ubiblock0_{}", v.vol_id);
+            if Path::new(&ubiblk).exists() {
+                let status = std::process::Command::new("/bin/ubiblock")
+                    .args(["-r", &format!("/dev/ubi0_{}", v.vol_id)])
+                    .status()
+                    .map_err(|e| format!("Running /bin/ubiblock -r for {name} failed: {e}"))?;
+                if !status.success() {
+                    return Err(format!("ubiblock -r failed for '{name}' (in use?). Aborting."));
+                }
+            }
+            // Safety check: verify the B volume content is byte-identical to its A counterpart
+            // before deleting it, so rollback to stock A remains guaranteed.
+            let a_name = name.trim_end_matches('2').to_string() + "1";
+            if let Some(av) = vols_now.iter().find(|x| x.name == a_name) {
+                let a_path = format!("/dev/ubi0_{}", av.vol_id);
+                let b_path = format!("/dev/ubi0_{}", v.vol_id);
+                let len = av.data_bytes.min(v.data_bytes);
+                if av.data_bytes != v.data_bytes || len == 0 {
+                    return Err(format!(
+                        "Refusing to remove '{name}': data_bytes {} != '{a_name}' data_bytes {}; run A/B sync first",
+                        v.data_bytes, av.data_bytes
+                    ));
+                }
+                let sha_a = sha256_volume(Path::new(&a_path), len).map_err(|e| format!("hash {a_name}: {e}"))?;
+                let sha_b = sha256_volume(Path::new(&b_path), len).map_err(|e| format!("hash {name}: {e}"))?;
+                if sha_a != sha_b {
+                    return Err(format!("Refusing to remove '{name}': SHA-256 differs from '{a_name}'"));
+                }
+            } else {
+                return Err(format!("Counterpart A volume '{a_name}' not found; refusing to remove '{name}'"));
+            }
+            rmvol_allow_verified_hg_bset(&ctrl, v.vol_id, name)?;
+            removed.push(format!("{name}(id={})", v.vol_id));
+        }
+    }
+
+    let info_after = discover_ubi0()?.0;
+    Ok((removed, info_after.avail_eraseblocks))
+}
+
+/// Create or update a volume on ubi0 for OpenWrt ("owrt", dynamic FIT container)
+/// or the 64 KiB factory image ("factory", static).
+/// Uses staging name + readback verification + atomic rename, vol_id >= 20.
+pub fn install_named_data_volume(
+    name: &str,
+    data: &[u8],
+    preferred_vol_id: i32,
+    static_vol: bool,
+) -> Result<(i32, u64), String> {
+    if !matches!(name, "owrt" | "factory") {
+        return Err(format!("Refusing to create non-whitelisted volume '{name}'"));
+    }
+    let ctrl = open_ubi_ctrl()?;
+    let staging_name = format!("{name}.new");
+    let (info, mut volumes) = discover_ubi0()?;
+    let leb = info.leb_size;
+
+    if let Some(stale) = volumes.iter().find(|v| v.name == staging_name).cloned() {
+        assert_safe_vol_id(stale.vol_id, "cleanup stale staging")?;
+        rmvol(&ctrl, stale.vol_id, &stale.name)?;
+    }
+
+    let (_, volumes_now) = discover_ubi0()?;
+    let needed_pebs = (data.len() as u64).div_ceil(leb);
+    let existing = volumes_now.iter().find(|v| v.name == name).cloned();
+    let avail_with_existing = info.avail_eraseblocks
+        + existing.as_ref().map(|v| v.reserved_ebs).unwrap_or(0);
+    if avail_with_existing < needed_pebs {
+        return Err(format!(
+            "Insufficient UBI space for '{name}': need {needed_pebs} PEBs, available {} (incl existing '{}')",
+            avail_with_existing,
+            existing.as_ref().map(|v| v.name.as_str()).unwrap_or("-")
+        ));
+    }
+
+    let vol_id = if existing.is_some() {
+        choose_free_vol_id(&volumes_now, 25, 25)?
+    } else {
+        choose_free_vol_id(&volumes_now, preferred_vol_id, 20)?
+    };
+    let bytes = (needed_pebs * leb) as i64;
+    mkvol(&ctrl, vol_id, bytes, static_vol, &staging_name)?;
+    if let Err(err) = vol_update_and_verify(vol_id, &staging_name, data) {
+        let _ = rmvol(&ctrl, vol_id, &staging_name);
+        return Err(err);
+    }
+
+    if let Some(old) = existing {
+        if old.vol_id < 20 {
+            // Existing OEM volume with custom name on low ID: do NOT touch it blindly.
+            let _ = rmvol(&ctrl, vol_id, &staging_name);
+            return Err(format!("Existing '{name}' is on reserved vol_id {}; refusing to overwrite", old.vol_id));
+        }
+        let old_name = format!("{name}.old");
+        rnvol(&ctrl, &[(old.vol_id, old_name.as_str()), (vol_id, name)])
+            .and_then(|()| rmvol(&ctrl, old.vol_id, old_name.as_str()))?;
+    } else {
+        rnvol(&ctrl, &[(vol_id, name)])?;
+    }
+    volumes.retain(|v| v.name != staging_name);
+    Ok((vol_id, needed_pebs))
+}
+
 pub fn sha256_volume(path: &Path, length: u64) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -439,13 +779,17 @@ pub fn sha256_volume(path: &Path, length: u64) -> io::Result<String> {
     Ok(hash::hex_lower(&hasher.finalize()))
 }
 
-pub fn install_phase_a_volumes(uboot_data: &[u8], stock_env: &UEnv) -> Result<PhaseAResult, String> {
+pub fn install_phase_a_volumes(
+    uboot_data: &[u8],
+    stock_env: &UEnv,
+    names: &PersistNames,
+) -> Result<PhaseAResult, String> {
     let (info, mut volumes) = discover_ubi0()?;
     let leb = info.leb_size;
     let ctrl = open_ubi_ctrl()?;
 
     // Clean up any stale staging/old volumes only if strictly vol_id >= 20.
-    for stale_name in [VOL_NAME_TEWA_UBOOT_NEW, VOL_NAME_TEWA_UBOOT_OLD] {
+    for stale_name in [names.uboot_new.as_str(), names.uboot_old.as_str()] {
         if let Some(stale) = volumes.iter().find(|v| v.name == stale_name).cloned() {
             assert_safe_vol_id(stale.vol_id, "cleanup stale volume")?;
             rmvol(&ctrl, stale.vol_id, stale_name)?;
@@ -455,10 +799,10 @@ pub fn install_phase_a_volumes(uboot_data: &[u8], stock_env: &UEnv) -> Result<Ph
 
     // Refuse if any tewa_* name collides with a stock vol_id < 20.
     for target in [
-        VOL_NAME_TEWA_UBOOT,
-        VOL_NAME_TEWA_MODE,
-        VOL_NAME_TEWA_ENV,
-        VOL_NAME_TEWA_ENV_R,
+        names.uboot.as_str(),
+        names.mode.as_str(),
+        names.env.as_str(),
+        names.env_r.as_str(),
     ] {
         if let Some(v) = volumes.iter().find(|v| v.name == target) {
             assert_safe_vol_id(v.vol_id, target)?;
@@ -468,15 +812,15 @@ pub fn install_phase_a_volumes(uboot_data: &[u8], stock_env: &UEnv) -> Result<Ph
     // Calculate upfront PEB requirement before creating anything.
     let (info, volumes) = discover_ubi0()?;
     let uboot_pebs = uboot_reserved_pebs(uboot_data.len(), leb)?;
-    let existing_mode = volumes.iter().find(|v| v.name == VOL_NAME_TEWA_MODE).cloned();
-    let existing_env = volumes.iter().find(|v| v.name == VOL_NAME_TEWA_ENV).cloned();
+    let existing_mode = volumes.iter().find(|v| v.name == names.mode.as_str()).cloned();
+    let existing_env = volumes.iter().find(|v| v.name == names.env.as_str()).cloned();
     let existing_env_r = volumes
         .iter()
-        .find(|v| v.name == VOL_NAME_TEWA_ENV_R)
+        .find(|v| v.name == names.env_r.as_str())
         .cloned();
     let existing_uboot = volumes
         .iter()
-        .find(|v| v.name == VOL_NAME_TEWA_UBOOT)
+        .find(|v| v.name == names.uboot.as_str())
         .cloned();
 
     let need_pebs = uboot_pebs
@@ -497,13 +841,13 @@ pub fn install_phase_a_volumes(uboot_data: &[u8], stock_env: &UEnv) -> Result<Ph
         choose_free_vol_id(&volumes, VOL_ID_TEWA_UBOOT, MIN_CUSTOM_VOL_ID)?
     };
     let uboot_bytes = (uboot_pebs * leb) as i64;
-    mkvol(&ctrl, staging_id, uboot_bytes, true, VOL_NAME_TEWA_UBOOT_NEW)?;
+    mkvol(&ctrl, staging_id, uboot_bytes, true, names.uboot_new.as_str())?;
 
-    let uboot_sha256 = match vol_update_and_verify(staging_id, VOL_NAME_TEWA_UBOOT_NEW, uboot_data)
+    let uboot_sha256 = match vol_update_and_verify(staging_id, names.uboot_new.as_str(), uboot_data)
     {
         Ok(sha) => sha,
         Err(err) => {
-            let _ = rmvol(&ctrl, staging_id, VOL_NAME_TEWA_UBOOT_NEW);
+            let _ = rmvol(&ctrl, staging_id, names.uboot_new.as_str());
             return Err(err);
         }
     };
@@ -512,16 +856,16 @@ pub fn install_phase_a_volumes(uboot_data: &[u8], stock_env: &UEnv) -> Result<Ph
         rnvol(
             &ctrl,
             &[
-                (old.vol_id, VOL_NAME_TEWA_UBOOT_OLD),
-                (staging_id, VOL_NAME_TEWA_UBOOT),
+                (old.vol_id, names.uboot_old.as_str()),
+                (staging_id, names.uboot.as_str()),
             ],
         )
-        .and_then(|()| rmvol(&ctrl, old.vol_id, VOL_NAME_TEWA_UBOOT_OLD))
+        .and_then(|()| rmvol(&ctrl, old.vol_id, names.uboot_old.as_str()))
     } else {
-        rnvol(&ctrl, &[(staging_id, VOL_NAME_TEWA_UBOOT)])
+        rnvol(&ctrl, &[(staging_id, names.uboot.as_str())])
     };
     if let Err(err) = rename_res {
-        let _ = rmvol(&ctrl, staging_id, VOL_NAME_TEWA_UBOOT_NEW);
+        let _ = rmvol(&ctrl, staging_id, names.uboot_new.as_str());
         return Err(err);
     }
 
@@ -530,7 +874,7 @@ pub fn install_phase_a_volumes(uboot_data: &[u8], stock_env: &UEnv) -> Result<Ph
 
     // 2. Ensure `tewa_mode` (vol_id=21, dynamic, 1 LEB, initialized to 4 zero bytes).
     let mode_vol_id = if let Some(existing) = existing_mode {
-        assert_safe_vol_id(existing.vol_id, VOL_NAME_TEWA_MODE)?;
+        assert_safe_vol_id(existing.vol_id, names.mode.as_str())?;
         if existing.vol_type != "dynamic" {
             return Err(format!(
                 "Existing tewa_mode (vol_id={}) is not dynamic ({})",
@@ -540,10 +884,10 @@ pub fn install_phase_a_volumes(uboot_data: &[u8], stock_env: &UEnv) -> Result<Ph
         existing.vol_id
     } else {
         let id = choose_free_vol_id(&volumes, VOL_ID_TEWA_MODE, MIN_CUSTOM_VOL_ID)?;
-        mkvol(&ctrl, id, leb as i64, false, VOL_NAME_TEWA_MODE)?;
+        mkvol(&ctrl, id, leb as i64, false, names.mode.as_str())?;
         id
     };
-    vol_update_and_verify(mode_vol_id, VOL_NAME_TEWA_MODE, &[0u8; 4])?;
+    vol_update_and_verify(mode_vol_id, names.mode.as_str(), &[0u8; 4])?;
 
     // Refresh list before creating env volumes.
     let (_, volumes) = discover_ubi0()?;
@@ -551,26 +895,26 @@ pub fn install_phase_a_volumes(uboot_data: &[u8], stock_env: &UEnv) -> Result<Ph
     // 3. Ensure `tewa_env` (vol_id=22) and `tewa_env_r` (vol_id=23), dynamic, 1 LEB each.
     let mut env_seeded = false;
     let env_vol_id = if let Some(existing) = existing_env {
-        assert_safe_vol_id(existing.vol_id, VOL_NAME_TEWA_ENV)?;
+        assert_safe_vol_id(existing.vol_id, names.env.as_str())?;
         existing.vol_id
     } else {
         let id = choose_free_vol_id(&volumes, VOL_ID_TEWA_ENV, MIN_CUSTOM_VOL_ID)?;
-        mkvol(&ctrl, id, leb as i64, false, VOL_NAME_TEWA_ENV)?;
-        let blob = uenv::encode_tewa_redundant_env(stock_env, 1)?;
-        vol_update_and_verify(id, VOL_NAME_TEWA_ENV, &blob)?;
+        mkvol(&ctrl, id, leb as i64, false, names.env.as_str())?;
+        let blob = uenv::encode_redundant_env(stock_env, 1, names)?;
+        vol_update_and_verify(id, names.env.as_str(), &blob)?;
         env_seeded = true;
         id
     };
 
     let (_, volumes) = discover_ubi0()?;
     let env_r_vol_id = if let Some(existing) = existing_env_r {
-        assert_safe_vol_id(existing.vol_id, VOL_NAME_TEWA_ENV_R)?;
+        assert_safe_vol_id(existing.vol_id, names.env_r.as_str())?;
         existing.vol_id
     } else {
         let id = choose_free_vol_id(&volumes, VOL_ID_TEWA_ENV_R, MIN_CUSTOM_VOL_ID)?;
-        mkvol(&ctrl, id, leb as i64, false, VOL_NAME_TEWA_ENV_R)?;
-        let blob = uenv::encode_tewa_redundant_env(stock_env, 0)?;
-        vol_update_and_verify(id, VOL_NAME_TEWA_ENV_R, &blob)?;
+        mkvol(&ctrl, id, leb as i64, false, names.env_r.as_str())?;
+        let blob = uenv::encode_redundant_env(stock_env, 0, names)?;
+        vol_update_and_verify(id, names.env_r.as_str(), &blob)?;
         env_seeded = true;
         id
     };

@@ -30,6 +30,71 @@ pub const SPL3_OFFSET: usize = 0x0b_a000;
 
 pub const TEWA_REDUND_ENV_SIZE: usize = 0x4000;
 
+// FiberHome HG5382A3 (boardid=968560REF) loader layout (verified on live mtd1 & OEM U-Boot):
+//   uEnv copy 0: PEB 2 @ 0x040000 (rel 0x00000)
+//   uEnv copy 1: PEB 5 @ 0x0b5000 (rel 0x15000) -- NOT 0x0af000 like TEWA!
+//   env_boot_magic in stock uEnv is literally "16384@0x40000,0xb5000".
+pub const HG_UENV0_OFFSET: usize = 0x04_0000;
+pub const HG_UENV1_OFFSET: usize = 0x0b_5000;
+pub const HG_UENV1_REL_IN_PEB5: usize = HG_UENV1_OFFSET - PEB5_OFFSET; // 0x15000
+
+// Chain loader for HG5382A3:
+//  - Uses NO `mw` command (OEM HG U-Boot lacks `mw`), and NEVER calls `saveenv`
+//    (avoids repeated erase of PEB 5 which holds running bootloader code).
+//  - Reads `tewa_mode` (4-byte LE value in UBI volume) via `ubi read` and compares
+//    the mapped word in RAM using `itest.l *<addr> == <val>` (verified on OEM itest).
+//  - tewa_mode == 0x53544f4b ("STOK") -> boot stock (`stock_boot`) permanently.
+//  - Otherwise chain-load our U-Boot from `tewa_uboot` at 0x06000000; on any failure
+//    fall back to stock_boot.
+pub const HG_UBOOT_LOAD_ADDR: &str = "0x06000000";
+pub const HG_STOCK_BOOTCMD: &str = "run once;sdk boot_img";
+pub const HG_CHAIN: &str =
+    "ubi part image;ubi read 0x02000000 hg5382a3_mode;if itest.l *0x02000000 == 0x53544f4b;then run stock_boot;else run hg5382a3_go;fi";
+pub const HG_GO: &str =
+    "if ubi read 0x06000000 hg5382a3_uboot;then go 0x06000000;fi;run stock_boot";
+pub const HG_BOOTCMD: &str = "run hg5382a3_chain";
+/// TEWA-1108V-style single-UBI partition layout: loader 2 MiB + image 253 MiB.
+/// The stock TPL reads `mtdparts` from uEnv to derive the image scan range.
+///
+/// **Important (Plan A / OEM U-Boot stay-in-chain trick)**: the stock OEM U-Boot
+/// rebuilds `mtdparts` from its hard-coded 4-partition template (`image` 164 MiB)
+/// whenever the existing `mtdparts` has <= 1 comma (<= 2 partitions).  Keeping a
+/// third dummy partition (`rsvd`, the reserved last 1 MiB with BBT) makes the
+/// comma count 2, so OEM U-Boot's builder early-returns and keeps THIS layout;
+/// its `ubi part image` view then has 2024 PEBs instead of 1312.
+pub const HG_MTDIDS: &str = "nand0=brcmnand.0";
+pub const HG_MTDPARTS: &str =
+    "brcmnand.0:2097152(loader),265289728@2097152(image),1048576@267386880(rsvd)";
+
+pub fn hg_uenv_layout_offsets() -> (usize, usize) {
+    (HG_UENV0_OFFSET, HG_UENV1_OFFSET)
+}
+
+/// Returns Some(env_boot_magic string) if this loader advertises a custom uEnv
+/// placement (HG uses `16384@0x40000,0xb5000`), or None for TEWA layout.
+fn detect_uenv_offsets(loader: &[u8]) -> (usize, usize) {
+    // Parse uEnv0 @ 0x40000 without sibling checks to read env_boot_magic.
+    if let Ok(env0) = UEnv::parse(&loader[UENV0_OFFSET..UENV0_OFFSET + UENV_RECORD_SIZE]) {
+        if let Some(raw) = env0.get(b"env_boot_magic") {
+            let s = String::from_utf8_lossy(raw);
+            if s.contains("@0x40000,0xb5000") {
+                return (HG_UENV0_OFFSET, HG_UENV1_OFFSET);
+            }
+        }
+    }
+    // Also handle case where env0 was modified/corrupt but bytes at 0xb5000 look like uEnv:
+    if loader.get(HG_UENV1_OFFSET..HG_UENV1_OFFSET + 4) == Some(&0x7545_6e76u32.to_le_bytes())
+        && loader.get(UENV1_OFFSET..UENV1_OFFSET + 4) != Some(&0x7545_6e76u32.to_le_bytes())
+    {
+        return (HG_UENV0_OFFSET, HG_UENV1_OFFSET);
+    }
+    (UENV0_OFFSET, UENV1_OFFSET)
+}
+
+pub fn is_hg_layout(loader: &[u8]) -> bool {
+    detect_uenv_offsets(loader) == (HG_UENV0_OFFSET, HG_UENV1_OFFSET)
+}
+
 pub const STOCK_BOOTCMD: &str = "run once;sdk boot_img";
 pub const TEWA_BOOTCMD: &str = "run tewa_chain";
 pub const TEWA_ONCE: &str =
@@ -46,6 +111,10 @@ const TEWA_ENV_KEYS: &[&[u8]] = &[
     b"tewa_go",
     b"tewa_chk",
     b"tewa_chain",
+    b"hg5382a3_once",
+    b"hg5382a3_go",
+    b"hg5382a3_chk",
+    b"hg5382a3_chain",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +332,13 @@ fn parse_entries(payload: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
 }
 
 pub fn verify_sibling_magics(loader: &[u8]) -> Result<(), String> {
+    verify_sibling_magics_at(loader, detect_uenv_offsets(loader))
+}
+
+fn verify_sibling_magics_at(
+    loader: &[u8],
+    (off0, off1): (usize, usize),
+) -> Result<(), String> {
     if loader.len() != LOADER_SIZE {
         return Err(format!(
             "Unexpected loader size {} (0x{:x}); expected {LOADER_SIZE} (0x{LOADER_SIZE:x})",
@@ -270,13 +346,28 @@ pub fn verify_sibling_magics(loader: &[u8]) -> Result<(), String> {
             loader.len()
         ));
     }
-    let checks = [
-        ("MCB1", MCB1_OFFSET, MCB_MAGIC),
-        ("SPL2", SPL2_OFFSET, SPL_HEADER_MAGIC),
-        ("MCB2", MCB2_OFFSET, MCB_MAGIC),
-        ("MCB3", MCB3_OFFSET, MCB_MAGIC),
-        ("SPL3", SPL3_OFFSET, SPL_HEADER_MAGIC),
-    ];
+    if off0 != UENV0_OFFSET || off1 >= LOADER_SIZE || off1 + UENV_RECORD_SIZE > LOADER_SIZE {
+        return Err(format!("Unsupported uEnv offsets 0x{off0:x}, 0x{off1:x}"));
+    }
+    let checks: Vec<(&str, usize, u32)> = if off1 == HG_UENV1_OFFSET {
+        // HG5382A3 layout: verify SPL1, MCB1, SPL2, MCB2 (before uEnv1), MCB3, SPL3.
+        vec![
+            ("SPL1", 0x00000, SPL_HEADER_MAGIC),
+            ("MCB1", 0x45000, MCB_MAGIC),
+            ("SPL2", 0x4a000, SPL_HEADER_MAGIC),
+            ("MCB2", 0xb0000, MCB_MAGIC),
+            ("MCB3", 0xba000, MCB_MAGIC),
+            ("SPL3", 0xbf000, SPL_HEADER_MAGIC),
+        ]
+    } else {
+        vec![
+            ("MCB1", MCB1_OFFSET, MCB_MAGIC),
+            ("SPL2", SPL2_OFFSET, SPL_HEADER_MAGIC),
+            ("MCB2", MCB2_OFFSET, MCB_MAGIC),
+            ("MCB3", MCB3_OFFSET, MCB_MAGIC),
+            ("SPL3", SPL3_OFFSET, SPL_HEADER_MAGIC),
+        ]
+    };
     for (name, offset, expected) in checks {
         let actual = read_u32_le(loader, offset)
             .ok_or_else(|| format!("loader truncated reading {name} at 0x{offset:x}"))?;
@@ -290,14 +381,19 @@ pub fn verify_sibling_magics(loader: &[u8]) -> Result<(), String> {
 }
 
 pub fn inspect_loader(loader: &[u8]) -> Result<(LoaderCheck, UEnv, UEnv), String> {
-    verify_sibling_magics(loader)?;
-    let env0 = UEnv::parse(&loader[UENV0_OFFSET..UENV0_OFFSET + UENV_RECORD_SIZE])
-        .map_err(|e| format!("uEnv copy 0 (PEB 2 @ 0x{UENV0_OFFSET:06x}): {e}"))?;
-    let env1 = UEnv::parse(&loader[UENV1_OFFSET..UENV1_OFFSET + UENV_RECORD_SIZE])
-        .map_err(|e| format!("uEnv copy 1 (PEB 5 @ 0x{UENV1_OFFSET:06x}): {e}"))?;
+    let (off0, off1) = detect_uenv_offsets(loader);
+    verify_sibling_magics_at(loader, (off0, off1))?;
+    let env0 = UEnv::parse(&loader[off0..off0 + UENV_RECORD_SIZE])
+        .map_err(|e| format!("uEnv copy 0 (@ 0x{off0:06x}): {e}"))?;
+    let env1 = UEnv::parse(&loader[off1..off1 + UENV_RECORD_SIZE])
+        .map_err(|e| format!("uEnv copy 1 (@ 0x{off1:06x}): {e}"))?;
     let bootcmd = env0.get_lossy(b"bootcmd").unwrap_or_default();
-    let already_migrated =
-        bootcmd == TEWA_BOOTCMD && env0.get(b"tewa_chain").is_some() && env0.get(b"tewa_go").is_some();
+    let already_migrated = (bootcmd == TEWA_BOOTCMD
+        && env0.get(b"tewa_chain").is_some()
+        && env0.get(b"tewa_go").is_some())
+        || (bootcmd == HG_BOOTCMD
+            && env0.get(b"hg5382a3_chain").is_some()
+            && env0.get(b"hg5382a3_go").is_some());
     let check = LoaderCheck {
         copy0_crc: env0.crc,
         copy1_crc: env1.crc,
@@ -328,25 +424,34 @@ fn build_patch_plan(
         return Err("Internal error: encoded uEnv round-trip mismatch".to_string());
     }
 
-    // Build PEB 5 replacement (uEnv copy 1 at +0x0f000..+0x13008).
+    let (off0, off1) = detect_uenv_offsets(loader);
+    let rel1 = off1.checked_sub(PEB5_OFFSET).ok_or("uEnv1 is not inside PEB 5")?;
+    if off0 < PEB2_OFFSET || off0 + UENV_RECORD_SIZE > PEB2_OFFSET + PEB_SIZE {
+        return Err("uEnv0 does not fit inside PEB 2".to_string());
+    }
+    if rel1 + UENV_RECORD_SIZE > PEB_SIZE {
+        return Err("uEnv1 record does not fit inside PEB 5".to_string());
+    }
+    let rel0 = off0 - PEB2_OFFSET;
+
     let mut peb5 = loader[PEB5_OFFSET..PEB5_OFFSET + PEB_SIZE].to_vec();
-    peb5[UENV1_REL_IN_PEB5..UENV1_REL_IN_PEB5 + UENV_RECORD_SIZE].copy_from_slice(&encoded);
+    peb5[rel1..rel1 + UENV_RECORD_SIZE].copy_from_slice(&encoded);
 
-    // Build PEB 2 replacement (uEnv copy 0 at +0x00000..+0x04008).
     let mut peb2 = loader[PEB2_OFFSET..PEB2_OFFSET + PEB_SIZE].to_vec();
-    peb2[..UENV_RECORD_SIZE].copy_from_slice(&encoded);
+    peb2[rel0..rel0 + UENV_RECORD_SIZE].copy_from_slice(&encoded);
 
-    // Verify sibling regions are untouched byte-for-byte.
-    if peb2[UENV_RECORD_SIZE..] != loader[PEB2_OFFSET + UENV_RECORD_SIZE..PEB2_OFFSET + PEB_SIZE] {
-        return Err("Internal error: PEB 2 sibling region modified".to_string());
+    // Verify ALL non-uEnv bytes in PEB 2 and PEB 5 are untouched byte-for-byte.
+    let mut diff_peb2 = peb2.clone();
+    diff_peb2[rel0..rel0 + UENV_RECORD_SIZE]
+        .copy_from_slice(&loader[off0..off0 + UENV_RECORD_SIZE]);
+    if diff_peb2 != loader[PEB2_OFFSET..PEB2_OFFSET + PEB_SIZE] {
+        return Err("Internal error: PEB 2 non-uEnv bytes modified".to_string());
     }
-    if peb5[..UENV1_REL_IN_PEB5] != loader[PEB5_OFFSET..PEB5_OFFSET + UENV1_REL_IN_PEB5] {
-        return Err("Internal error: PEB 5 prefix region modified".to_string());
-    }
-    if peb5[UENV1_REL_IN_PEB5 + UENV_RECORD_SIZE..]
-        != loader[PEB5_OFFSET + UENV1_REL_IN_PEB5 + UENV_RECORD_SIZE..PEB5_OFFSET + PEB_SIZE]
-    {
-        return Err("Internal error: PEB 5 suffix region modified".to_string());
+    let mut diff_peb5 = peb5.clone();
+    diff_peb5[rel1..rel1 + UENV_RECORD_SIZE]
+        .copy_from_slice(&loader[off1..off1 + UENV_RECORD_SIZE]);
+    if diff_peb5 != loader[PEB5_OFFSET..PEB5_OFFSET + PEB_SIZE] {
+        return Err("Internal error: PEB 5 non-uEnv bytes modified".to_string());
     }
 
     // Verify sibling magics in the candidate PEBs themselves.
@@ -368,10 +473,109 @@ fn build_patch_plan(
     })
 }
 
+pub fn apply_hg_chain(env: &mut UEnv) -> Result<(), String> {
+    apply_hg_chain_keep_mtdparts(env)?;
+    // TEWA-1108V-style partition layout (loader 2 MiB + image 253 MiB + rsvd 1 MiB):
+    // the trailing `rsvd` partition keeps the comma count at 2 (>1) so the OEM
+    // U-Boot's hard-coded mtdparts rebuild (0x100a1c0) early-returns and uses
+    // this layout (2024 PEB image view) instead of rebuilding 164 MiB/1312 PEB.
+    // The stock TPL reads mtdparts from uEnv to bound its UBI image scan.
+    env.set(b"mtdids", HG_MTDIDS.as_bytes())?;
+    env.set(b"mtdparts", HG_MTDPARTS.as_bytes())?;
+    Ok(())
+}
+
+/// Same chain variables as `apply_hg_chain`, but leaves `mtdparts`/`mtdids`
+/// untouched.  Used for the two-stage install: while the OEM system (image
+/// 164 MiB) is still on flash, the stock TPL must keep scanning only 164 MiB;
+/// the 253 MiB layout is written later from the new U-Boot once the `ipg` and
+/// raw `factory` regions have been erased.
+pub fn apply_hg_chain_keep_mtdparts(env: &mut UEnv) -> Result<(), String> {
+    env.set(b"bootcmd", HG_BOOTCMD.as_bytes())?;
+    env.set(b"stock_boot", HG_STOCK_BOOTCMD.as_bytes())?;
+    env.set(b"hg5382a3_go", HG_GO.as_bytes())?;
+    env.set(b"hg5382a3_chain", HG_CHAIN.as_bytes())?;
+    Ok(())
+}
+
+/// Stage-1 loader plan: chain to the new U-Boot but keep the stock mtdparts
+/// (image 164 MiB) so the OEM TPL still attaches the existing UBI cleanly.
+pub fn plan_install_stage1(loader: &[u8]) -> Result<LoaderPatchPlan, String> {
+    let (_check, env0, env1) = inspect_loader(loader)?;
+    let mut patched = env0.clone();
+    if is_hg_layout(loader) {
+        apply_hg_chain_keep_mtdparts(&mut patched)?;
+    } else {
+        return Err("Stage-1 install requires the HG5382A3 loader layout".into());
+    }
+    build_patch_plan(loader, &env0, &env1, patched)
+}
+
+/// Produces the *final* loader image (253 MiB image partition) from a loader
+/// image.  Used in stage 2 from U-Boot after erasing the ipg/factory regions.
+pub fn plan_final_loader(loader: &[u8]) -> Result<(Vec<u8>, LoaderPatchPlan), String> {
+    let (_check, env0, env1) = inspect_loader(loader)?;
+    let mut patched = env0.clone();
+    if is_hg_layout(loader) {
+        apply_hg_chain(&mut patched)?;
+    } else {
+        return Err("Final loader requires the HG5382A3 loader layout".into());
+    }
+    let plan = build_patch_plan(loader, &env0, &env1, patched)?;
+    // Compose the full 2 MiB loader image: PEB5 (with uEnv1) and PEB2 (with uEnv0).
+    let mut out = loader.to_vec();
+    out[PEB5_OFFSET..PEB5_OFFSET + PEB_SIZE].copy_from_slice(&plan.peb5);
+    out[PEB2_OFFSET..PEB2_OFFSET + PEB_SIZE].copy_from_slice(&plan.peb2);
+    Ok((out, plan))
+}
+
+/// Rewrites an already-migrated HG5382A3 uEnv chain from the legacy `tewa_*`
+/// names to the board-specific `hg5382a3_*` names (U-Boot now uses
+/// CONFIG_BCM685XX_NAME_PREFIX="hg5382a3").
+pub fn plan_rename_hg_names(loader: &[u8]) -> Result<LoaderPatchPlan, String> {
+    let (_check, env0, env1) = inspect_loader(loader)?;
+    let mut patched = env0.clone();
+    if let Some(v) = env0.get(b"tewa_chain") {
+        let mut s = String::from_utf8_lossy(v).into_owned();
+        s = s.replace("tewa_mode", "hg5382a3_mode").replace("tewa_uboot", "hg5382a3_uboot")
+             .replace("tewa_go", "hg5382a3_go").replace("tewa_chk", "hg5382a3_chk");
+        patched.remove(b"tewa_chain");
+        patched.set(b"hg5382a3_chain", s.as_bytes())?;
+    }
+    if let Some(v) = env0.get(b"tewa_go") {
+        let mut s = String::from_utf8_lossy(v).into_owned();
+        s = s.replace("tewa_mode", "hg5382a3_mode").replace("tewa_uboot", "hg5382a3_uboot");
+        patched.remove(b"tewa_go");
+        patched.set(b"hg5382a3_go", s.as_bytes())?;
+    }
+    if let Some(v) = env0.get(b"tewa_chk") {
+        let s = String::from_utf8_lossy(v).into_owned();
+        patched.remove(b"tewa_chk");
+        patched.set(b"hg5382a3_chk", s.as_bytes())?;
+    }
+    if let Some(v) = env0.get(b"tewa_once") {
+        let s = String::from_utf8_lossy(v).into_owned()
+            .replace("tewa_mode", "hg5382a3_mode");
+        patched.remove(b"tewa_once");
+        patched.set(b"hg5382a3_once", s.as_bytes())?;
+    }
+    if let Some(bc) = env0.get_lossy(b"bootcmd") {
+        let nb = bc.replace("tewa_chain", "hg5382a3_chain");
+        if nb != bc {
+            patched.set(b"bootcmd", nb.as_bytes())?;
+        }
+    }
+    build_patch_plan(loader, &env0, &env1, patched)
+}
+
 pub fn plan_install(loader: &[u8]) -> Result<LoaderPatchPlan, String> {
     let (_check, env0, env1) = inspect_loader(loader)?;
     let mut patched = env0.clone();
-    patched.apply_tewa_chain()?;
+    if is_hg_layout(loader) {
+        apply_hg_chain(&mut patched)?;
+    } else {
+        patched.apply_tewa_chain()?;
+    }
     build_patch_plan(loader, &env0, &env1, patched)
 }
 
@@ -401,21 +605,32 @@ pub fn strip_trailing_newlines(raw: &[u8]) -> &[u8] {
 
 /// Builds a standard U-Boot `CONFIG_ENV_REDUNDANT` image (`CONFIG_ENV_SIZE = 0x4000`).
 /// Layout: `[0..4]` IEEE CRC32 LE over `[5..0x4000)`, `[4]` flags, `[5..0x4000]` NUL-separated entries + `\0\0` + zero pad.
-pub fn encode_tewa_redundant_env(stock_env: &UEnv, flags: u8) -> Result<Vec<u8>, String> {
-    let mut entries: Vec<(&[u8], Vec<u8>)> = Vec::new();
+pub fn encode_redundant_env(
+    stock_env: &UEnv,
+    flags: u8,
+    names: &crate::ubi::PersistNames,
+) -> Result<Vec<u8>, String> {
+    let pref = names.prefix.as_str();
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     if let Some(ethaddr) = stock_env.get(b"ethaddr") {
         let clean = strip_trailing_newlines(ethaddr);
         if !clean.is_empty() {
-            entries.push((b"ethaddr", clean.to_vec()));
+            entries.push((b"ethaddr".to_vec(), clean.to_vec()));
         }
     }
-    entries.push((b"httpd_dhcp", b"1".to_vec()));
-    entries.push((b"httpd_dhcp_end", b"192.168.1.199".to_vec()));
-    entries.push((b"httpd_dhcp_start", b"192.168.1.100".to_vec()));
-    entries.push((b"ipaddr", b"192.168.1.1".to_vec()));
-    entries.push((b"loadaddr", b"0x01000000".to_vec()));
-    entries.push((b"netmask", b"255.255.255.0".to_vec()));
-    entries.push((b"tewa_boot_default", b"recovery".to_vec()));
+    entries.push((b"bootcmd".to_vec(), format!("{pref}_boot").into_bytes()));
+    entries.push((b"httpd_dhcp".to_vec(), b"1".to_vec()));
+    entries.push((b"httpd_dhcp_end".to_vec(), b"192.168.1.199".to_vec()));
+    entries.push((b"httpd_dhcp_start".to_vec(), b"192.168.1.100".to_vec()));
+    entries.push((b"ipaddr".to_vec(), b"192.168.1.1".to_vec()));
+    let hg = stock_env.get(b"boardid") == Some(b"968560REF" as &[u8])
+        || stock_env.get(b"env_boot_magic").map(|v| v.windows(7).any(|w| w == b"0xb5000")).unwrap_or(false);
+    entries.push((b"loadaddr".to_vec(), if hg { b"0x06000000".to_vec() } else { b"0x01000000".to_vec() }));
+    entries.push((b"netmask".to_vec(), b"255.255.255.0".to_vec()));
+    entries.push((
+        format!("{pref}_boot_default").into_bytes(),
+        if hg { b"openwrt".to_vec() } else { b"recovery".to_vec() },
+    ));
 
     let mut buf = vec![0u8; TEWA_REDUND_ENV_SIZE];
     buf[4] = flags;
@@ -425,7 +640,7 @@ pub fn encode_tewa_redundant_env(stock_env: &UEnv, flags: u8) -> Result<Vec<u8>,
         if pos + needed + 1 > buf.len() {
             return Err("Redundant U-Boot env overflow".to_string());
         }
-        buf[pos..pos + k.len()].copy_from_slice(k);
+        buf[pos..pos + k.len()].copy_from_slice(&k);
         pos += k.len();
         buf[pos] = b'=';
         pos += 1;
@@ -490,7 +705,7 @@ mod tests {
             &orig[PEB5_OFFSET + UENV1_REL_IN_PEB5 + UENV_RECORD_SIZE..PEB5_OFFSET + PEB_SIZE]
         );
 
-        let redund = encode_tewa_redundant_env(&plan.base_env, 1).unwrap();
+        let redund = encode_redundant_env(&plan.base_env, 1, &crate::ubi::PersistNames::tewa()).unwrap();
         assert_eq!(redund.len(), TEWA_REDUND_ENV_SIZE);
         let stored = u32::from_le_bytes(redund[0..4].try_into().unwrap());
         assert_eq!(stored, hash::crc32(&redund[5..]));
