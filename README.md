@@ -87,12 +87,20 @@ Legacy volume names (`tewa_*`, `hg5382a3_*`, `g3000t_*`) remain supported at run
        --loader mtd1-loader.bin --oem-factory mtd4-factory.bin -o factory.bin
      ```
    - Upload `fiberhome-hg5382a3/u-boot.bin`, click **Start migration**, then **Reboot router now**.
+   - **Direct-bootfs1 mode (optional)**: instead of `u-boot.bin` you can select a **`bootfs1` FIT** (e.g. `bootfs1-direct.fit`, built by `scripts/mk-bcm685xx-bootfs.sh`: stock ATF + our PIE U-Boot at 0x01000000 + board fdt).  The tool then writes that FIT in place into the `bootfs1` UBI volume (readback verified), removes standby stock OS volumes, creates the `uboot_mode` / `uboot_env` / `uboot_env_r` persistence volumes, and leaves the loader uEnv, `uboot` volume and `owrt` untouched.  When a `.fit` is selected the wizard reveals a **`factory.bin` (64 KiB)** upload field - select the `factory.bin` from the previous step too (required in direct mode).  TPL/ATF then start the custom U-Boot straight from `bootfs1`.
 4. **U-Boot 2026.07 Web Recovery (`http://192.168.1.1/`)**:
    - Custom U-Boot automatically boots in stock-safe **164 MiB mode** (preserving stock `ipg` & `factory` MTDs until `factory.bin` is imported).
    - **Factory 板级数据**: Upload `factory.bin` (64 KiB). *(If `image` has 0 free PEBs due to factory bad blocks, run **UBI 管理 → 安全重建 UBI** once first — it safely frees ~135 MiB inside 164 MiB without touching raw `factory` MTD — then upload `factory.bin`.)*
    - **UBI 管理**: Click **安全重建 UBI 并扩容至 253 MiB** — once `factory` is valid, U-Boot cleans stock volumes, erases `ipg` + raw `factory`, atomically updates `loader` PEB 5 -> PEB 2 to the 3-partition 253 MiB `mtdparts`, and re-attaches full **253 MiB (~235 MiB free)** `ubi0`.
    - **固件升级**: Upload `immortalwrt-bcmbca-generic-fiberhome_hg5382a3-squashfs-sysupgrade.itb` (auto-creates `rootfs_data` overlay).
    - **启动管理**: Set default boot to **OpenWrt**, click **立即启动 OpenWrt**!
+
+   **Direct-bootfs1 mode notes for step 4**:
+   - **No `uboot` UBI volume is normal**: the FIT lives in `bootfs1`, so vol 20 does not exist; `安全重建 UBI` does not require it.
+   - **Factory is already imported**: the direct-bootfs1 stage-1 wrote the `factory` volume, so you can skip the **Factory 板级数据** upload and go straight to **UBI 管理 → 安全重建 UBI 并扩容至 253 MiB** (one click: cleans stock volumes, erases `ipg`/`factory`, atomically writes the 3-partition 253 MiB `loader` uEnv and re-attaches the 253 MiB `ubi0`).
+   - **"更新定制 U-Boot"**: in direct mode the upload must be a **`bootfs1` FIT** (the page only accepts `.fit`); it is written in place into the existing `bootfs1` static volume (reserved PEBs unchanged) with readback verification, `bootfs2` / `metadata1/2` untouched.  A plain `u-boot.bin` is rejected.
+   - **`STOK` / return-to-stock and the OEM UDP 13456 rescue are unavailable** (no stock OEM U-Boot left to run `sdk boot_img`).  To go back to stock, restore your full `mtd0` backup, or write the stock `bootfs1` FIT back (`ubiupdatevol /dev/ubi0_3 mtd7_bootfs1.bin`) together with the stock rootfs volumes.
+   - A plain reboot lands in the U-Boot Web UI by default (`boot_default=recovery`); set **启动管理 → default boot = OpenWrt** if you want it to boot OpenWrt automatically.
 
 ## Build & Test
 
