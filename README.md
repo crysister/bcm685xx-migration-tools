@@ -32,14 +32,16 @@ Legacy volume names (`tewa_*`, `hg5382a3_*`, `g3000t_*`) remain supported at run
 - **Automatic Board Profile Detection (`--board tewa-1108v | fiberhome-hg5382a3 | sony-g3000t`)**:
   - Auto-detects `tewa-1108v`, `fiberhome-hg5382a3`, or `sony-g3000t` from `/proc/mtd` and Device Tree (`968560REF` / `fiberhome,hg5382a3`).
   - Enforces **strict per-board FDT & `_TEXT_BASE` validation** so cross-board `u-boot.bin` images are always rejected.
-- **Web Wizard (`--listen 0.0.0.0:3333`)**: Bilingual EN/ZH 3-step backup, flash, and rollback UI.
+- **Web Wizard (`--listen 0.0.0.0:3333`)**: Bilingual EN/ZH 3-step backup, flash, and rollback UI.  Step 2 accepts a `bootfs1` FIT too (then also upload `factory.bin`): it switches to the direct-bootfs1 install (stage-1 on the stock `ipg` layout, full rebuild on the 253 MiB layout) instead of the chain-load path.
 - **CLI Mode**:
   - `--board <tewa-1108v|fiberhome-hg5382a3|sony-g3000t>` — override board auto-detection.
   - `--check` — read-only inspection of MTDs, `loader`/`uEnv` or G3000T `mtd0`/`NVRAM_DATA`/`bootflag`/OTP, and UBI volumes.
-  - `--dry-run [u-boot.bin] [--stage1 <stage1.bin>]` — validate images & migration plan without writing flash.
+  - `--dry-run [u-boot.bin|bootfs1-direct.fit] [--stage1 <stage1.bin>]` — validate images & migration plan without writing flash (a `bootfs1` FIT is recognised and checked against the `bootfs1` UBI volume instead of the loader uEnv).
   - `--install <u-boot.bin> [--stage1 <stage1.bin>] [--force-otp-unverified]` — install unified U-Boot (Web recovery + return-to-stock).
   - `--install-hg-stage1 <u-boot.bin> --openwrt <sysupgrade.itb> --factory <factory.bin> [--trial-once]` — (HG5382A3 OEM Linux) Stage-1 install keeping active `rootfs1`/`felix1` and stock 164 MiB `mtdparts`.
+    If the first argument is a **`bootfs1` FIT** (a FIT carrying `/images/uboot` + `/images/atf`, e.g. `bootfs1-direct.fit`) it switches to the **direct-bootfs1** path: writes that FIT in place into the `bootfs1` UBI volume, removes standby stock OS volumes, writes the `factory` volume, creates the `uboot_mode`/`uboot_env`/`uboot_env_r` persistence volumes (boot_default=recovery so a reboot lands in the Web UI), and leaves the loader uEnv and `openwrt` untouched (reboot → direct U-Boot Web → one-click 安全重建 UBI, which also expands 164→253 MiB → upload openwrt.itb).
   - `--install-hg-full <u-boot.bin> --openwrt <sysupgrade.itb> --factory <factory.bin>` — (HG5382A3 OpenWrt/initramfs) clean 253 MiB 3-partition rebuild (`loader`, 253 MiB `image`, 1 MiB `rsvd`).
+    With a **`bootfs1` FIT** as the first argument it does the direct-bootfs1 variant: writes `bootfs1`, erases `ipg`+`factory`, creates `owrt`/`factory`/`rootfs_data` plus `uboot_mode`/`uboot_env`/`uboot_env_r` (still no `uboot` volume - our U-Boot IS bootfs1) and sets the 253 MiB 3-partition `mtdparts` (same table as the U-Boot Web `安全重建 UBI` expansion).
   - `--gen-final-loader <in-loader.bin> <out-loader.bin>` — offline generator for the 253 MiB 3-part HG5382A3 `loader`.
   - `--boot-trial-once` / `--activate` / `--return-to-stock` — write `TRY1` / `0` / `STOK` cookie to `uboot_mode`.
   - `--rescue-hg-udp <shell|restore|probe> [--loader <2mib.bin>] [--target 192.168.1.1:13456] [--hwcfg 0x7d]` — offline PC rescue client for FiberHome HG5382A3 OEM U-Boot UDP 13456 (`FHBD` multi-pkg; rewrites ONLY `loader` PEB 2 & PEB 5, never touches SPL/MCB).
@@ -85,12 +87,20 @@ Legacy volume names (`tewa_*`, `hg5382a3_*`, `g3000t_*`) remain supported at run
        --loader mtd1-loader.bin --oem-factory mtd4-factory.bin -o factory.bin
      ```
    - Upload `fiberhome-hg5382a3/u-boot.bin`, click **Start migration**, then **Reboot router now**.
+   - **Direct-bootfs1 mode (optional)**: instead of `u-boot.bin` you can select a **`bootfs1` FIT** (e.g. `bootfs1-direct.fit`, built by `scripts/mk-bcm685xx-bootfs.sh`: stock ATF + our PIE U-Boot at 0x01000000 + board fdt).  The tool then writes that FIT in place into the `bootfs1` UBI volume (readback verified), removes standby stock OS volumes, creates the `uboot_mode` / `uboot_env` / `uboot_env_r` persistence volumes, and leaves the loader uEnv, `uboot` volume and `owrt` untouched.  When a `.fit` is selected the wizard reveals a **`factory.bin` (64 KiB)** upload field - select the `factory.bin` from the previous step too (required in direct mode).  TPL/ATF then start the custom U-Boot straight from `bootfs1`.
 4. **U-Boot 2026.07 Web Recovery (`http://192.168.1.1/`)**:
    - Custom U-Boot automatically boots in stock-safe **164 MiB mode** (preserving stock `ipg` & `factory` MTDs until `factory.bin` is imported).
    - **Factory 板级数据**: Upload `factory.bin` (64 KiB). *(If `image` has 0 free PEBs due to factory bad blocks, run **UBI 管理 → 安全重建 UBI** once first — it safely frees ~135 MiB inside 164 MiB without touching raw `factory` MTD — then upload `factory.bin`.)*
    - **UBI 管理**: Click **安全重建 UBI 并扩容至 253 MiB** — once `factory` is valid, U-Boot cleans stock volumes, erases `ipg` + raw `factory`, atomically updates `loader` PEB 5 -> PEB 2 to the 3-partition 253 MiB `mtdparts`, and re-attaches full **253 MiB (~235 MiB free)** `ubi0`.
    - **固件升级**: Upload `immortalwrt-bcmbca-generic-fiberhome_hg5382a3-squashfs-sysupgrade.itb` (auto-creates `rootfs_data` overlay).
    - **启动管理**: Set default boot to **OpenWrt**, click **立即启动 OpenWrt**!
+
+   **Direct-bootfs1 mode notes for step 4**:
+   - **No `uboot` UBI volume is normal**: the FIT lives in `bootfs1`, so vol 20 does not exist; `安全重建 UBI` does not require it.
+   - **Factory is already imported**: the direct-bootfs1 stage-1 wrote the `factory` volume, so you can skip the **Factory 板级数据** upload and go straight to **UBI 管理 → 安全重建 UBI 并扩容至 253 MiB** (one click: cleans stock volumes, erases `ipg`/`factory`, atomically writes the 3-partition 253 MiB `loader` uEnv and re-attaches the 253 MiB `ubi0`).
+   - **"更新定制 U-Boot"**: in direct mode the upload must be a **`bootfs1` FIT** (the page only accepts `.fit`); it is written in place into the existing `bootfs1` static volume (reserved PEBs unchanged) with readback verification, `bootfs2` / `metadata1/2` untouched.  A plain `u-boot.bin` is rejected.
+   - **`STOK` / return-to-stock and the OEM UDP 13456 rescue are unavailable** (no stock OEM U-Boot left to run `sdk boot_img`).  To go back to stock, restore your full `mtd0` backup, or write the stock `bootfs1` FIT back (`ubiupdatevol /dev/ubi0_3 mtd7_bootfs1.bin`) together with the stock rootfs volumes.
+   - A plain reboot lands in the U-Boot Web UI by default (`boot_default=recovery`); set **启动管理 → default boot = OpenWrt** if you want it to boot OpenWrt automatically.
 
 ## Build & Test
 

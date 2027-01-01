@@ -91,9 +91,13 @@
     <h2 id="s2-title" data-t="flashTitle">Upload BCM685xx U-Boot binary &amp; migrate</h2>
     <p class="hint" data-t="flashHint" {{TEWA_HIDDEN}}>The uploaded image is checked for size (64 KiB &ndash; 1.2 MiB), ARM64 branch entry instruction, U-Boot banner, and embedded FDT matching this board before anything is written.</p>
     <p class="hint" data-t="flashHintG3000t" {{G3000T_HIDDEN}}>The uploaded U-Boot binary is strictly checked for BCM6858 / Sony NSD-G3000T FDT (brcm,bcm96858 / sony,nsd-g3000t) and packed into filestruct_cfe.bin (vol_id=10) for cferam2 then cferam1, while kfs_1 is seeded with uboot_env/uboot_env_r/uboot_mode. Optionally upload an unsecure BCM96858 Stage-1 (mtd0) image — live cfe-v, NVRAM_DATA, and all nVrAmDaT mirrors are spliced automatically.</p>
+    <p class="hint" id="direct-hint" data-t="directHint" hidden>This board also accepts a <code>bootfs1 FIT</code> (<code>bootfs1-direct.fit</code>) for the direct-bootfs1 layout. Then also upload <code>factory.bin</code> (64 KiB) below — it writes the <code>bootfs1</code> volume + factory + persistence volumes and does not touch the loader uEnv.</p>
     <form id="flash-form">
       <label><span data-t="imageLabel">U-Boot binary (u-boot.bin)</span>
-        <input id="image" name="image" type="file" accept=".bin,application/octet-stream" required>
+        <input id="image" name="image" type="file" accept=".bin,.fit,application/octet-stream" required>
+      </label>
+      <label id="factory-wrap" hidden><span data-t="factoryLabel">factory.bin (64 KiB, required for a bootfs1 FIT)</span>
+        <input id="factory" name="factory" type="file" accept=".bin,application/octet-stream">
       </label>
       <label {{G3000T_HIDDEN}}><span data-t="stage1Label">Optional Stage-1 binary for mtd0 (unsecure cferom / u-boot-tpl, max 2 MiB)</span>
         <input id="stage1" name="stage1" type="file" accept=".bin,application/octet-stream">
@@ -191,6 +195,8 @@ const words = {
     flashHint: 'The uploaded image is checked for size (64 KiB – 1.2 MiB), ARM64 branch entry instruction, U-Boot banner, and embedded FDT matching this board before anything is written.',
     flashHintG3000t: 'The uploaded U-Boot binary is strictly checked for BCM6858 / Sony NSD-G3000T FDT (brcm,bcm96858 / sony,nsd-g3000t) and packed into filestruct_cfe.bin (vol_id=10) for cferam2 then cferam1, while kfs_1 is seeded with uboot_env/uboot_env_r/uboot_mode. Optionally upload an unsecure BCM96858 Stage-1 (mtd0) image — live cfe-v, NVRAM_DATA, and all nVrAmDaT mirrors are spliced automatically.',
     imageLabel: 'U-Boot binary (u-boot.bin)',
+    directHint: 'This board also accepts a bootfs1 FIT (bootfs1-direct.fit) for the direct-bootfs1 layout. Then also upload factory.bin (64 KiB) below - it writes the bootfs1 volume + factory + persistence volumes and does not touch the loader uEnv.',
+    factoryLabel: 'factory.bin (64 KiB, required for a bootfs1 FIT)',
     stage1Label: 'Optional Stage-1 binary for mtd0 (unsecure cferom / u-boot-tpl, max 2 MiB)',
     forceOtpLabel: 'I have verified SoC OTP is unsecure (required if /dev/otp cannot be auto-verified when flashing Stage-1)',
     keepPower: 'Do not cut power during migration. A full 2 MiB backup of loader is saved to /tmp/bcm6856-loader-backup.bin first. PEB 5 is written and 128 KiB readback-verified before PEB 2 is touched.',
@@ -198,6 +204,7 @@ const words = {
     preFlash: 'Download the pre-flash 2 MiB loader backup',
     doneTitle: 'Migration complete',
     doneHint: 'Unified U-Boot is installed and verified. Reboot to enter the Web recovery UI at http://192.168.1.1/ (DHCP pool 192.168.1.100–199).',
+    directDoneHint: 'bootfs1 FIT written and verified. Reboot: TPL/ATF start our U-Boot directly; open the Web UI at http://192.168.1.1/ and run the one-click UBI rebuild, then upload the firmware.',
     kvUboot: isG3000t ? 'filestruct_cfe.bin' : 'uboot',
     kvUbootSha: 'U-Boot SHA-256',
     kvVols: isG3000t ? 'cferam2 / cferam1' : 'UBI volumes',
@@ -260,6 +267,8 @@ const words = {
     flashHint: '写入前将校验镜像大小（64 KiB – 1.2 MiB）、ARM64 跳转指令、U-Boot 横幅及与当前板型匹配的内嵌 FDT。',
     flashHintG3000t: '写入前将严格校验 BCM6858 / Sony NSD-G3000T FDT（brcm,bcm96858 / sony,nsd-g3000t），打包为 filestruct_cfe.bin（vol_id=10）并按 cferam2 → cferam1 顺序写入，同时在 kfs_1 初始化 uboot_env/uboot_env_r/uboot_mode。如同时上传未加密 BCM96858 Stage-1（mtd0），将自动拼接保留本机 cfe-v、主 NVRAM_DATA 及全部 nVrAmDaT 镜像！',
     imageLabel: 'U-Boot 镜像（u-boot.bin）',
+    directHint: '本板型也支持直替模式的 bootfs1 FIT（bootfs1-direct.fit）。上传它时请同时在下面上传 factory.bin（64 KiB）——它会写入 bootfs1 卷 + factory + 持久化卷，不动 loader uEnv。',
+    factoryLabel: 'factory.bin（64 KiB，上传 bootfs1 FIT 时必填）',
     stage1Label: '可选 mtd0 Stage-1 镜像（未加密 cferom / u-boot-tpl，最大 2 MiB）',
     forceOtpLabel: '我已确认本机 SoC OTP 为未加密模式（当无法自动读取 /dev/otp 且刷写 Stage-1 时需勾选）',
     keepPower: '迁移期间切勿断电！写入前会先保存完整 2 MiB loader 备份至 /tmp/bcm6856-loader-backup.bin。PEB 5 写入并完成 128 KiB 回读校验后，才会写入 PEB 2。',
@@ -267,6 +276,7 @@ const words = {
     preFlash: '下载刷写前 2 MiB loader 备份',
     doneTitle: '迁移完成',
     doneHint: '统一版 U-Boot 已写入并校验通过。重启后请访问 http://192.168.1.1/（DHCP 地址池 192.168.1.100–199）。',
+    directDoneHint: 'bootfs1 FIT 已写入并校验通过。重启后 TPL/ATF 直接启动我们的 U-Boot，打开 http://192.168.1.1/ 执行一次「安全重建 UBI」并上传固件即可。',
     kvUboot: isG3000t ? 'filestruct_cfe.bin' : 'uboot',
     kvUbootSha: 'U-Boot SHA-256',
     kvVols: isG3000t ? 'cferam2 / cferam1' : 'UBI 卷 ID',
@@ -327,6 +337,9 @@ const next = document.querySelector('#next');
 const submit = document.querySelector('#submit');
 const form = document.querySelector('#flash-form');
 const imageInput = document.querySelector('#image');
+const factoryInput = document.querySelector('#factory');
+const factoryWrap = document.querySelector('#factory-wrap');
+const directHint = document.querySelector('#direct-hint');
 const statusEl = document.querySelector('#status');
 const doneStatusEl = document.querySelector('#done-status');
 const doneSummary = document.querySelector('#done-summary');
@@ -339,6 +352,12 @@ const rebootBtn = document.querySelector('#reboot-btn');
 
 let currentStep = 1;
 let busy = false;
+
+function looksLikeFit() {
+  const f = imageInput.files[0];
+  if (!f) return false;
+  return /\.fit$/i.test(f.name);
+}
 
 function updateSubmit() {
   submit.disabled = busy || !imageInput.files.length;
@@ -364,7 +383,13 @@ next.addEventListener('click', () => {
 back.addEventListener('click', () => {
   if (currentStep === 2 && !busy) showStep(1);
 });
-imageInput.addEventListener('change', updateSubmit);
+imageInput.addEventListener('change', () => {
+  const fit = looksLikeFit();
+  factoryWrap.hidden = !fit;
+  directHint.hidden = !fit;
+  if (!fit) factoryInput.value = '';
+  updateSubmit();
+});
 
 document.querySelectorAll('.sha-btn').forEach(btn => {
   btn.addEventListener('click', async () => {
@@ -417,6 +442,14 @@ form.addEventListener('submit', async event => {
         document.querySelector('#res-vols').textContent = `uboot=${data.uboot_vol_id}, uboot_mode=${data.mode_vol_id}, uboot_env=${data.env_vol_id}, uboot_env_r=${data.env_r_vol_id}`;
         document.querySelector('#res-crc').textContent = `${data.old_uenv_crc} -> ${data.new_uenv_crc} (${data.new_uenv_active_bytes} B)`;
         document.querySelector('#res-backup').textContent = `${data.backup_path} (${data.backup_sha256})`;
+      }
+      if (data.direct) {
+        document.querySelector('#res-uboot').textContent = 'bootfs1 (direct-bootfs1 FIT)';
+        document.querySelector('#res-uboot-sha').textContent = data.message;
+        document.querySelector('#res-vols').textContent = '-';
+        document.querySelector('#res-crc').textContent = '-';
+        document.querySelector('#res-backup').textContent = '-';
+        doneSummary.textContent = t('directDoneHint');
       }
       resultKv.hidden = false;
       busy = false;

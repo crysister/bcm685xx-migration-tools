@@ -178,6 +178,34 @@ pub fn validate_uboot_for_board(data: &[u8], board: BoardProfile) -> Result<Vali
     Ok(info)
 }
 
+
+
+/// Detects a replacement `bootfs1` FIT (ATF + our U-Boot + fdt) and validates its shape.
+///
+/// A FIT used as bootfs1 must be a flattened device tree carrying /images/uboot and
+/// /images/atf.  Returns `Ok(Some(sha256))` when `data` is such a FIT, `Ok(None)` when it
+/// is not a FIT at all (i.e. a plain u-boot.bin), and `Err` for a malformed FIT.
+pub fn detect_bootfs1_fit(data: &[u8]) -> Result<Option<String>, String> {
+    if data.len() < 40 || data[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
+        return Ok(None);
+    }
+    let total = u32::from_be_bytes(data[4..8].try_into().expect("4 bytes")) as usize;
+    if total < 40 || total > data.len() {
+        return Err(format!(
+            "Malformed FIT: header totalsize {total} does not fit in {} bytes",
+            data.len()
+        ));
+    }
+    let fit = &data[..total];
+    if !dtb::is_bootfs1_fit(fit) {
+        return Err(
+            "FIT is missing /images/uboot or /images/atf - not a bootfs1 FIT (refusing)"
+                .to_string(),
+        );
+    }
+    Ok(Some(hash::sha256_hex(data)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +262,88 @@ mod tests {
         with_log[0x200..0x200 + incidental.len()].copy_from_slice(incidental);
         let validated = validate_uboot_for_board(&with_log, BoardProfile::FiberhomeHg5382a3).unwrap();
         assert_eq!(validated.banner, "U-Boot 2026.07");
+    }
+
+    #[test]
+    fn detects_bootfs1_fit_by_images_nodes() {
+        // Build a tiny FIT-like FDT: / { images { uboot {}; atf {}; } }
+        fn be32(v: u32) -> [u8; 4] {
+            v.to_be_bytes()
+        }
+        let mut strings = Vec::new();
+        strings.extend_from_slice(b"#address-cells\0");
+        let ac_off = 0u32;
+
+        let mut st = Vec::new();
+        st.extend_from_slice(&be32(1)); // BEGIN root
+        st.extend_from_slice(&[0, 0, 0, 0]);
+        // prop #address-cells = 1
+        st.extend_from_slice(&be32(3));
+        st.extend_from_slice(&be32(4));
+        st.extend_from_slice(&be32(ac_off));
+        st.extend_from_slice(&be32(1));
+        // node images
+        st.extend_from_slice(&be32(1));
+        let name = b"images\0";
+        st.extend_from_slice(name);
+        while st.len() % 4 != 0 {
+            st.push(0);
+        }
+        for child in [b"uboot\0".as_slice(), b"atf\0".as_slice()] {
+            st.extend_from_slice(&be32(1));
+            st.extend_from_slice(child);
+            while st.len() % 4 != 0 {
+                st.push(0);
+            }
+            st.extend_from_slice(&be32(2)); // END child
+        }
+        st.extend_from_slice(&be32(2)); // END images
+        st.extend_from_slice(&be32(2)); // END root
+        st.extend_from_slice(&be32(9)); // END
+
+        let mem = [0u8; 16];
+        let struct_off = 40 + mem.len();
+        let strings_off = struct_off + st.len();
+        let total = strings_off + strings.len();
+        let mut dtb = Vec::new();
+        dtb.extend_from_slice(&[0xd0, 0x0d, 0xfe, 0xed]);
+        dtb.extend_from_slice(&be32(total as u32));
+        dtb.extend_from_slice(&be32(struct_off as u32));
+        dtb.extend_from_slice(&be32(strings_off as u32));
+        dtb.extend_from_slice(&be32(40));
+        dtb.extend_from_slice(&be32(17));
+        dtb.extend_from_slice(&be32(16));
+        dtb.extend_from_slice(&be32(0));
+        dtb.extend_from_slice(&be32(strings.len() as u32));
+        dtb.extend_from_slice(&be32(st.len() as u32));
+        dtb.extend_from_slice(&mem);
+        dtb.extend_from_slice(&st);
+        dtb.extend_from_slice(&strings);
+
+        let res = detect_bootfs1_fit(&dtb).expect("parse");
+        assert!(res.is_some(), "FIT with images/uboot+atf accepted");
+
+        // a plain u-boot.bin (ARM64 branch) -> Ok(None)
+        let ub = vec![0x0au8; 128 * 1024];
+        assert!(detect_bootfs1_fit(&ub).expect("plain uboot").is_none());
+
+        // FIT without atf -> Err
+        assert!(detect_bootfs1_fit(&dtb[..40]).is_err());
+    }
+
+    #[test]
+    fn detects_real_bootfs1_fit_if_present() {
+        let paths = [
+            "/home/luzze/HG5382A3/replace-stock-uboot/bootfs1-direct.fit",
+            "/home/luzze/HG5382A3/hg5382A3刷机-direct/bootfs1-direct.fit",
+        ];
+        let Some(d) = paths.iter().find_map(|p| std::fs::read(p).ok()) else {
+            return;
+        };
+        assert!(detect_bootfs1_fit(&d).expect("real fit").is_some());
+        // and a real os-upgrade FIT (openwrt.itb) must be rejected
+        if let Ok(itb) = std::fs::read("/home/luzze/HG5382A3/hg5382A3刷机-direct/openwrt.itb") {
+            assert!(detect_bootfs1_fit(&itb).is_err(), "openwrt.itb must be rejected");
+        }
     }
 }

@@ -149,6 +149,62 @@ pub fn compatible(dtb: &[u8]) -> Option<Vec<&str>> {
     Some(entries)
 }
 
+
+/// Lists the names of the immediate sub-nodes of the node at `path` (e.g. "/images").
+pub fn subnode_names<'a>(dtb: &'a [u8], path: &str) -> Option<Vec<&'a str>> {
+    if !validate_header(dtb) {
+        return None;
+    }
+    let total = be_u32(dtb, 4)? as usize;
+    let struct_offset = be_u32(dtb, 8)? as usize;
+    let dtb = &dtb[..total];
+    let want: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+
+    let mut cursor = struct_offset;
+    let mut path_stack: Vec<&str> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
+    loop {
+        let token = be_u32(dtb, cursor)?;
+        cursor += 4;
+        match token {
+            FDT_BEGIN_NODE => {
+                let start = cursor;
+                while *dtb.get(cursor)? != 0 {
+                    cursor += 1;
+                }
+                let name = std::str::from_utf8(&dtb[start..cursor]).ok()?;
+                cursor = start + (cursor - start + 1).next_multiple_of(4);
+                path_stack.push(name);
+                let depth = path_stack.len();
+                // path_stack[0] is the root node's empty name; we want the nodes that are
+                // immediate children of the node at `want` (e.g. /images -> its children).
+                if depth == want.len() + 2 && path_stack[1..depth - 1] == want[..] {
+                    names.push(name);
+                }
+            }
+            FDT_END_NODE => {
+                path_stack.pop()?;
+            }
+            FDT_NOP => {}
+            FDT_END => return Some(names),
+            FDT_PROP => {
+                let length = be_u32(dtb, cursor)? as usize;
+                cursor = cursor.checked_add(8)?;
+                cursor = cursor.checked_add(length.next_multiple_of(4))?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// True if the FDT is a FIT image that carries /images/uboot and /images/atf.
+pub fn is_bootfs1_fit(dtb: &[u8]) -> bool {
+    let Some(images) = subnode_names(dtb, "/images") else {
+        return false;
+    };
+    images.contains(&"uboot") && images.contains(&"atf")
+}
+
 #[cfg(test)]
 pub(crate) mod fixture {
     use super::*;

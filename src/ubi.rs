@@ -923,6 +923,84 @@ pub fn install_named_data_volume(
     Ok((vol_id, sha))
 }
 
+/// Direct-bootfs1 helper: make sure `uboot_mode`, `uboot_env`, `uboot_env_r`
+/// exist (dynamic, 1 LEB each) and hold the given initial contents.
+///
+/// The direct-bootfs1 U-Boot has no `uboot` volume (it *is* bootfs1), but it
+/// still reads/writes its persistent preferences (`boot_default`, `boot_once`,
+/// `httpd_dhcp`, ...) from `uboot_env`/`uboot_env_r`; without them the Web UI
+/// "default boot target" / "boot_once" buttons silently have nowhere to save.
+///
+/// Returns (mode_id, env_id, env_r_id).
+pub fn ensure_persist_vols_direct(
+    stock_env: &UEnv,
+    boot_default: &str,
+) -> Result<(i32, i32, i32), String> {
+    let (info, mut volumes) = discover_ubi0()?;
+    let leb = info.leb_size;
+    let ctrl = open_ubi_ctrl()?;
+
+    let mut created = 0u64;
+    for target in [VOL_NAME_MODE, VOL_NAME_ENV, VOL_NAME_ENV_R] {
+        if !volumes.iter().any(|v| v.name == target) {
+            created += 1;
+        }
+    }
+    if info.avail_eraseblocks < created {
+        return Err(format!(
+            "Not enough free UBI PEBs for the persistence volumes: need {created}, available {}",
+            info.avail_eraseblocks
+        ));
+    }
+
+    let mode_id = match volumes.iter().find(|v| v.name == VOL_NAME_MODE).cloned() {
+        Some(v) => {
+            assert_safe_vol_id(v.vol_id, VOL_NAME_MODE)?;
+            v.vol_id
+        }
+        None => {
+            let id = choose_free_vol_id(&volumes, VOL_ID_MODE, MIN_CUSTOM_VOL_ID)?;
+            mkvol(&ctrl, id, leb as i64, false, VOL_NAME_MODE)?;
+            let (_, vols) = discover_ubi0()?;
+            volumes = vols;
+            id
+        }
+    };
+    vol_update_and_verify(mode_id, VOL_NAME_MODE, &MODE_CUSTOM.to_le_bytes())?;
+
+    let env_id = match volumes.iter().find(|v| v.name == VOL_NAME_ENV).cloned() {
+        Some(v) => {
+            assert_safe_vol_id(v.vol_id, VOL_NAME_ENV)?;
+            v.vol_id
+        }
+        None => {
+            let id = choose_free_vol_id(&volumes, VOL_ID_ENV, MIN_CUSTOM_VOL_ID)?;
+            mkvol(&ctrl, id, leb as i64, false, VOL_NAME_ENV)?;
+            let (_, vols) = discover_ubi0()?;
+            volumes = vols;
+            id
+        }
+    };
+    let env_blob = uenv::encode_redundant_env(stock_env, boot_default, 1)?;
+    vol_update_and_verify(env_id, VOL_NAME_ENV, &env_blob)?;
+
+    let env_r_id = match volumes.iter().find(|v| v.name == VOL_NAME_ENV_R).cloned() {
+        Some(v) => {
+            assert_safe_vol_id(v.vol_id, VOL_NAME_ENV_R)?;
+            v.vol_id
+        }
+        None => {
+            let id = choose_free_vol_id(&volumes, VOL_ID_ENV_R, MIN_CUSTOM_VOL_ID)?;
+            mkvol(&ctrl, id, leb as i64, false, VOL_NAME_ENV_R)?;
+            id
+        }
+    };
+    let env_r_blob = uenv::encode_redundant_env(stock_env, boot_default, 0)?;
+    vol_update_and_verify(env_r_id, VOL_NAME_ENV_R, &env_r_blob)?;
+
+    Ok((mode_id, env_id, env_r_id))
+}
+
 /// Create an empty dynamic `rootfs_data` volume (zero binary blobs!) using remaining
 /// space while reserving 2 PEBs for Linux `CONFIG_MTD_UBI_FASTMAP`.
 pub fn install_empty_rootfs_data_volume() -> Result<(i32, u64), String> {

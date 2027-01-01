@@ -45,7 +45,7 @@
 > **准备文件**（请提前准备好对应机型的以下 4 个文件）：
 > 1. 路由器端静态二进制：`bcm685xx-migration-tools`（`aarch64-unknown-linux-musl`）
 > 2. 电脑端板级生成工具：`bcm685xx-factory`
-> 3. 对应机型的定制 U-Boot：`output/<机型>/u-boot.bin`
+> 3. 对应机型的定制 U-Boot：`output/<机型>/u-boot.bin`；HG5382A3 也可用**直替 bootfs1 的 FIT 镜像**（如 `bootfs1-direct.fit`，由 U-Boot 仓库的 `scripts/mk-bcm685xx-bootfs.sh` 生成，见下文「直替 bootfs1 模式」）
 > 4. 对应机型的 ImmortalWrt 固件：`immortalwrt-bcmbca-generic-<机型>-squashfs-sysupgrade.itb`
 
 ### 方案 A：烽火 HG5382A3（从原厂 164 MiB 到完整 253 MiB ImmortalWrt）
@@ -112,6 +112,7 @@ chmod +x /tmp/mig && /tmp/mig --listen 0.0.0.0:3333
    ```
    *(也可直接用整片备份生成：`bcm685xx-factory build --board fiberhome-hg5382a3 --nand-dump mtd0-brcmnand-full.bin -o factory.bin`)*
 4. 切换到 **「2. 上传镜像并迁移」**，选择 `fiberhome-hg5382a3/u-boot.bin`（工具会自动通过 `/dev/fhdrv_kdrv_board` 解除原厂 MTD 写保护），点击 **「开始迁移」**；等待校验成功提示后点击 **「立即重启路由器」**。
+   - **直替 bootfs1 模式（可选）**：如果第 3 个文件换成 `bootfs1-direct.fit`（包含 ATF + 定制 U-Boot + 板级 fdt 的 FIT），工具会自动按直替模式安装：把该 FIT 原位写入 `bootfs1` 静态卷并回读校验，同时创建 `uboot_mode` / `uboot_env` / `uboot_env_r` 持久卷；**不写 `uboot` 卷、不改 `loader` uEnv、不写 `owrt`**。此时页面会多出一个 **`factory.bin`（64 KiB）** 上传框——把第 3 步生成的 `factory.bin` 一并选上再点「开始迁移」（直替模式必需）。之后重启由 TPL/ATF 直接加载 `bootfs1` 里的定制 U-Boot。
 
 #### 第 4 步：U-Boot 2026.07 Web Recovery 扩容与刷入 ImmortalWrt
 1. 重启后约 10 秒，电脑浏览器打开 **`http://192.168.1.1/`**（确保电脑 IP 为 `192.168.1.2/24`）。此时定制 U-Boot 自动以原厂安全的 **164 MiB 模式**运行。
@@ -120,6 +121,14 @@ chmod +x /tmp/mig && /tmp/mig --listen 0.0.0.0:3333
 3. 确认 `factory.bin` 校验通过后，进入 **「UBI 管理」**，点击 **「安全重建 UBI 并扩容至 253 MiB」**：U-Boot 将自动擦除 `ipg` 与旧 `factory`、原子更新 `loader` 到 3 分区 253 MiB 布局并重新挂载完整 **253 MiB（约 235 MiB 可用）** `ubi0`。
 4. 进入 **「固件升级」**，上传 `immortalwrt-bcmbca-generic-fiberhome_hg5382a3-squashfs-sysupgrade.itb`（刷写并校验完成后将自动创建占据全部剩余空间的 `rootfs_data`）。
 5. 进入 **「启动管理」**，将默认启动项设为 **OpenWrt**，点击 **「立即启动 OpenWrt」**，完成刷机！
+
+**直替 bootfs1 模式下的差异（第 4 步注意点）**：
+
+- **没有 `uboot` 卷是正常的**：直替模式把 U-Boot 放在 `bootfs1` 的 FIT 里，UBI 中不再有 `uboot` 卷（vol 20），`安全重建 UBI` 也不会要求它。
+- **Factory 已就绪**：直替模式的 Stage-1 已经把 `factory.bin` 写进 `factory` 卷，所以第 4 步第 2 小步可直接跳过，直接去 **「UBI 管理」** 点 **「安全重建 UBI 并扩容至 253 MiB」**（会一次完成：清理原厂卷 + 擦除 `ipg`/`factory` + 原子写 `loader` 3 分区 253 MiB 表 + 重新挂载 253 MiB `ubi0`）。
+- **「更新定制 U-Boot」**：直替模式上传的是 **`bootfs1` FIT**（如 `bootfs1-direct.fit`），页面会只接受 `.fit`；写入时「原位」更新 `bootfs1` 静态卷（保留其预留 PEB）并回读校验，`bootfs2` / `metadata1/2` 不会被动。上传普通 `u-boot.bin` 会被拒绝。
+- **`STOK` / 回原厂、原厂 UDP 13456 救砖通道不可用**：原厂 OEM U-Boot 已被替换，无法用 `sdk boot_img` 移交回原厂。要回原厂，用第 3 步备份的整片 `mtd0` 做整片恢复，或在 OpenWrt 里用 `ubiupdatevol /dev/ubi0_3 mtd7_bootfs1.bin` 把原厂 `bootfs1` FIT 写回去（同时恢复原厂 rootfs 卷）。
+- 重启后默认会停在 U-Boot Web 页面（`boot_default=recovery`）；要每次自动进 OpenWrt，在 **「启动管理」** 把默认启动项设为 **OpenWrt** 即可。
 
 ---
 
@@ -160,8 +169,13 @@ chmod +x /tmp/mig && /tmp/mig --listen 0.0.0.0:3333
 # 只读环境巡检（检查 MTD、loader/uEnv、OTP 与现有 UBI 卷）
 ./bcm685xx-migration-tools --check
 
-# 演练校验（不写入任何闪存）
+# 演练校验（不写入任何闪存）；也可以传 bootfs1-direct.fit（直替模式，校验 bootfs1 卷容量）
 ./bcm685xx-migration-tools --dry-run u-boot.bin
+./bcm685xx-migration-tools --dry-run bootfs1-direct.fit
+
+# 直替模式安装（以下两条会自动识别 bootfs1-direct.fit，不需要 --openwrt）
+./bcm685xx-migration-tools --install-hg-stage1 bootfs1-direct.fit --factory factory.bin
+./bcm685xx-migration-tools --install-hg-full bootfs1-direct.fit --factory factory.bin [--openwrt openwrt.itb]
 
 # 命令行直接安装定制 U-Boot（支持 --no-reboot 跳过自动重启）
 ./bcm685xx-migration-tools --install u-boot.bin [--board <机型>] [--no-reboot]
