@@ -518,6 +518,21 @@ pub fn plan_install_for_board(
     build_patch_plan_custom(loader, check.kind, &env0, &env1, patched)
 }
 
+/// Direct-bootfs1 build: rewrite only `mtdids`/`mtdparts` to the expanded 253 MiB
+/// table.  `bootcmd`/chain variables are left untouched (the OEM U-Boot no longer
+/// runs; if bootfs1 is ever bad and the SPL menu falls back to bootfs2, the OEM
+/// U-Boot still reads them as before).
+pub fn plan_install_direct(loader: &[u8]) -> Result<LoaderPatchPlan, String> {
+    let (check, env0, env1) = inspect_loader(loader)?;
+    if check.kind != LoaderKind::FiberhomeHg5382a3 {
+        return Err("plan_install_direct is FiberHome HG5382A3 only".to_string());
+    }
+    let mut patched = env0.clone();
+    patched.set(b"mtdids", HG_MTDIDS.as_bytes())?;
+    patched.set(b"mtdparts", HG_MTDPARTS_EXPANDED.as_bytes())?;
+    build_patch_plan_custom(loader, check.kind, &env0, &env1, patched)
+}
+
 pub fn plan_install(loader: &[u8]) -> Result<LoaderPatchPlan, String> {
     let (check, env0, env1) = inspect_loader(loader)?;
     let mut patched = env0.clone();

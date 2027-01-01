@@ -160,8 +160,13 @@ chmod +x /tmp/mig && /tmp/mig --listen 0.0.0.0:3333
 # 只读环境巡检（检查 MTD、loader/uEnv、OTP 与现有 UBI 卷）
 ./bcm685xx-migration-tools --check
 
-# 演练校验（不写入任何闪存）
+# 演练校验（不写入任何闪存）；也可以传 bootfs1-direct.fit（直替模式，校验 bootfs1 卷容量）
 ./bcm685xx-migration-tools --dry-run u-boot.bin
+./bcm685xx-migration-tools --dry-run bootfs1-direct.fit
+
+# 直替模式安装（以下两条会自动识别 bootfs1-direct.fit，不需要 --openwrt）
+./bcm685xx-migration-tools --install-hg-stage1 bootfs1-direct.fit --factory factory.bin
+./bcm685xx-migration-tools --install-hg-full bootfs1-direct.fit --factory factory.bin [--openwrt openwrt.itb]
 
 # 命令行直接安装定制 U-Boot（支持 --no-reboot 跳过自动重启）
 ./bcm685xx-migration-tools --install u-boot.bin [--board <机型>] [--no-reboot]

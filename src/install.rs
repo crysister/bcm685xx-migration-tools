@@ -214,6 +214,43 @@ pub fn dry_run(board: BoardProfile, upload: Option<&[u8]>) -> Result<String, Str
     let mut uboot_pebs_note = None;
 
     if let Some(data) = upload {
+        // A bootfs1 FIT (ATF + our U-Boot + fdt) is the direct-bootfs1 payload:
+        // it goes into the existing `bootfs1` UBI volume and does NOT touch the
+        // loader uEnv / `uboot` volume at all.
+        if let Some(fit_sha) = image::detect_bootfs1_fit(data)? {
+            out.push_str(&format!(
+                "bootfs1 FIT: OK ({} B, sha256={fit_sha})\n",
+                data.len()
+            ));
+            let (info, vols) = ubi::discover_ubi0()?;
+            let bf = vols
+                .iter()
+                .find(|v| v.name == "bootfs1")
+                .ok_or_else(|| "Refusing: UBI volume 'bootfs1' not found on ubi0".to_string())?;
+            if bf.vol_id != HG_BOOTFS1_VOL_ID {
+                return Err(format!(
+                    "Refusing: 'bootfs1' is vol_id {} (expected {}); unexpected UBI layout",
+                    bf.vol_id, HG_BOOTFS1_VOL_ID
+                ));
+            }
+            let needed = (data.len() as u64).div_ceil(info.leb_size).max(1);
+            if needed > bf.reserved_ebs {
+                return Err(format!(
+                    "bootfs1 FIT ({} B, {} LEBs) does not fit in bootfs1 ({} reserved PEBs)",
+                    data.len(), needed, bf.reserved_ebs
+                ));
+            }
+            if ubi::is_vol_mounted(bf.vol_id, &bf.name) {
+                return Err("Refusing: 'bootfs1' is currently mounted".to_string());
+            }
+            out.push_str(&format!(
+                "ubi0 plan: OK (bootfs1=vol {} needs {needed} of {} PEBs; direct-bootfs1 hides loader uEnv change)\n",
+                bf.vol_id, bf.reserved_ebs
+            ));
+            out.push_str("note: direct-bootfs1 mode also creates uboot_mode/uboot_env/uboot_env_r and the factory volume; nothing else\n");
+            out.push_str("dry-run complete: no flash or UBI changes were made\n");
+            return Ok(out);
+        }
         let img = image::validate_uboot_for_board(data, board)?;
         out.push_str(&format!(
             "image: OK ({}, text_base=0x{:08x}, sha256={}, banner=\"{}\", model={:?})\n",
@@ -408,14 +445,98 @@ pub fn install(upload: &[u8]) -> Result<InstallReport, String> {
 /// HG5382A3 Stage-1 safe install while running OEM Linux (keeps active `rootfs1`/`felix1`
 /// and stock 164M `mtdparts`, frees only unmounted standby `rootfs2`/`felix2`, writes
 /// `uboot` + `owrt` + `factory` + `rootfs_data`, and arms `TRY1` one-shot trial guard).
+/// Direct-bootfs1 build (HG5382A3): `bootfs1` UBI volume id (static, 98 PEBs).
+const HG_BOOTFS1_VOL_ID: i32 = 3;
+
+/// Write a replacement `bootfs1` FIT into the existing static UBI volume `bootfs1`
+/// (in place via UBI_IOCVOLUP; reserved PEBs unchanged) and verify by readback.
+fn install_direct_bootfs1(fit: &[u8]) -> Result<String, String> {
+    let (info, vols) = ubi::discover_ubi0()?;
+    let bf = vols
+        .iter()
+        .find(|v| v.name == "bootfs1")
+        .ok_or_else(|| "Refusing: UBI volume 'bootfs1' not found on ubi0".to_string())?;
+    if bf.vol_id != HG_BOOTFS1_VOL_ID {
+        return Err(format!(
+            "Refusing: 'bootfs1' is vol_id {} (expected {}); unexpected UBI layout",
+            bf.vol_id, HG_BOOTFS1_VOL_ID
+        ));
+    }
+    let needed = (fit.len() as u64).div_ceil(info.leb_size).max(1);
+    if needed > bf.reserved_ebs {
+        return Err(format!(
+            "bootfs1 FIT ({} B, {} LEBs) does not fit in bootfs1 ({} reserved PEBs)",
+            fit.len(), needed, bf.reserved_ebs
+        ));
+    }
+    if ubi::is_vol_mounted(bf.vol_id, &bf.name) {
+        return Err("Refusing: 'bootfs1' is currently mounted".to_string());
+    }
+    ubi::remove_ubiblock_if_present(bf.vol_id)?;
+    let sha = ubi::update_existing_vol_and_verify(0, bf.vol_id, &bf.name, fit)?;
+    Ok(sha)
+}
+
 pub fn install_hg_stage1(
     uboot: &[u8],
-    openwrt: &[u8],
+    openwrt: Option<&[u8]>,
     factory: &[u8],
     trial_once: bool,
 ) -> Result<String, String> {
     require_root()?;
+
+    // ── direct-bootfs1 mode: the <uboot> argument is a bootfs1 FIT (ATF + U-Boot + fdt)
+    if let Some(fit_sha) = image::detect_bootfs1_fit(uboot)? {
+        if factory.len() != 65536 {
+            return Err(format!(
+                "Invalid factory.bin size ({} bytes; expected 65536 bytes)",
+                factory.len()
+            ));
+        }
+        let all_mtd = mtd::discover_partitions()
+            .map_err(|e| format!("Reading /proc/mtd failed: {e}"))?;
+        let _fh_unlock = mtd::FhMtdUnlockGuard::unlock_named(&all_mtd, &["image"])?;
+        let bootfs_sha = install_direct_bootfs1(uboot)?;
+        // Free the unmounted standby volumes so the factory volume fits in the old 164M UBI.
+        let removed = ubi::remove_unmounted_hg_oem_os_volumes()?;
+        let (fac_id, fac_sha) =
+            ubi::install_named_data_volume(ubi::VOL_NAME_FACTORY, ubi::VOL_ID_FACTORY, factory, true)?;
+        // No `uboot` volume (our U-Boot IS bootfs1), but we do want the persistent
+        // preference volumes so the Web UI "default boot target" / "boot_once" buttons can
+        // actually save.  boot_default=recovery => a plain reboot lands in the U-Boot Web UI.
+        // Seed the fresh env with the defaults only; ethaddr is applied from the
+        // factory volume by U-Boot at runtime.
+        let stock_env = uenv::UEnv {
+            env_size: uenv::UENV_ENV_SIZE as u32,
+            crc: 0,
+            entries: Vec::new(),
+        };
+        let (mode_id, env_id, env_r_id) =
+            ubi::ensure_persist_vols_direct(&stock_env, "recovery")?;
+        // NOTE: the loader uEnv is left untouched (the stock 164M mtdparts is still correct
+        // until the Web "安全重建 UBI" one-click expansion runs).
+        unsafe { libc::sync() };
+        return Ok(format!(
+            "HG5382A3 direct-bootfs1 Stage-1 complete!\n  \
+             bootfs1: vol {HG_BOOTFS1_VOL_ID} ({} B FIT, sha256={fit_sha}, readback={bootfs_sha})\n  \
+             removed standby OEM vols: {:?}\n  factory: vol {fac_id} (static, 64 KiB, sha256={fac_sha})\n  \
+             uboot_mode: vol {mode_id} (0x{:08x})\n  \
+             uboot_env: vol {env_id}, uboot_env_r: vol {env_r_id} (boot_default=recovery)\n  \
+             loader uEnv: unchanged (stock 164M)\n  \
+             note: openwrt.itb is NOT written in this step (the UBI rebuild below wipes the owrt volume anyway)\n\
+             Next: reboot -> direct U-Boot Web Recovery ->\n\
+               UBI 管理 -> 安全重建 UBI (one click: frees stock volumes + expands 164M -> 253M)\n\
+               -> upload openwrt.itb -> boot OpenWrt\n",
+            uboot.len(),
+            removed,
+            ubi::MODE_CUSTOM
+        ));
+    }
+
     let img = image::validate_uboot_for_board(uboot, BoardProfile::FiberhomeHg5382a3)?;
+    let openwrt = openwrt.ok_or_else(|| {
+        "--install-hg-stage1 with a plain u-boot.bin requires --openwrt <sysupgrade.itb> (only the bootfs1-FIT / direct mode can omit it)".to_string()
+    })?;
     if factory.len() != 65536 {
         return Err(format!(
             "Invalid factory.bin size ({} bytes; expected 65536 bytes)",
@@ -524,9 +645,111 @@ pub fn install_hg_stage1(
 /// volumes are unmounted): erases `ipg` & raw `factory` MTDs, removes `rootfs1/2` + `felix1/2`,
 /// installs unified volumes (`uboot`, `uboot_mode=0`, `uboot_env/r`, dynamic `owrt`, static `factory`,
 /// empty dynamic `rootfs_data`), and writes 3-part 253M `mtdparts` into loader PEB 5 -> PEB 2.
-pub fn install_hg_full(uboot: &[u8], openwrt: &[u8], factory: &[u8]) -> Result<String, String> {
+pub fn install_hg_full(uboot: &[u8], openwrt: Option<&[u8]>, factory: &[u8]) -> Result<String, String> {
     require_root()?;
+
+    // ── direct-bootfs1 mode: <uboot> is a bootfs1 FIT (ATL + U-Boot + fdt)
+    if let Some(fit_sha) = image::detect_bootfs1_fit(uboot)? {
+        if factory.len() != 65536 {
+            return Err(format!(
+                "Invalid factory.bin size ({} bytes; expected 65536 bytes)",
+                factory.len()
+            ));
+        }
+        let all_mtd = mtd::discover_partitions()
+            .map_err(|e| format!("Reading /proc/mtd failed: {e}"))?;
+        let _fh_unlock = mtd::FhMtdUnlockGuard::unlock_named(
+            &all_mtd,
+            &["loader", "image", "ipg", "factory"],
+        )?;
+        let loader_part = mtd::find_loader_partition(&all_mtd)?;
+        if !loader_part.writeable() {
+            return Err(format!("{} is read-only", loader_part.path.display()));
+        }
+        let dev = MtdDevice::open(loader_part)
+            .map_err(|e| format!("Opening loader read-write failed: {e}"))?;
+        verify_loader_geometry(&dev)?;
+        dev.check_eraseblock_good(PEB5_OFFSET as u64)?;
+        dev.check_eraseblock_good(PEB2_OFFSET as u64)?;
+
+        let mut current = vec![0u8; LOADER_SIZE];
+        dev.read_exact_at(0, &mut current)
+            .map_err(|e| format!("Reading loader failed: {e}"))?;
+        let plan = uenv::plan_install_direct(&current)?;
+
+        // 1. write the bootfs1 FIT (atomic in-place UBI volume update)
+        let bootfs_sha = install_direct_bootfs1(uboot)?;
+
+        // 2. erase ipg+factory so `image` can grow to 253 MiB
+        if ubi::discover_ubi(1).is_ok() {
+            ubi::detach_ubi_device(1)?;
+        }
+        let mut erased_mtds = Vec::new();
+        for mtd_name in ["ipg", "factory"] {
+            if let Ok(part) = mtd::find_named_physical(&all_mtd, mtd_name) {
+                let mdev = MtdDevice::open(part)
+                    .map_err(|e| format!("Opening MTD '{mtd_name}' failed: {e}"))?;
+                let count = mdev
+                    .erase_all()
+                    .map_err(|e| format!("Erasing MTD '{mtd_name}' failed: {e}"))?;
+                erased_mtds.push(format!("{mtd_name}({count} PEBs)"));
+            }
+        }
+
+        // 3. remove stock OS volumes, create owrt (optional) / factory / rootfs_data
+        let removed = ubi::remove_all_hg_oem_os_volumes()?;
+        let owrt_info = match openwrt {
+            Some(owrt) => {
+                let (id, sha) = ubi::install_named_data_volume(
+                    ubi::VOL_NAME_OWRT, ubi::VOL_ID_OWRT, owrt, false)?;
+                Some((id, sha, owrt.len()))
+            }
+            None => None,
+        };
+        let (fac_id, fac_sha) =
+            ubi::install_named_data_volume(ubi::VOL_NAME_FACTORY, ubi::VOL_ID_FACTORY, factory, true)?;
+        let (data_id, data_pebs) = ubi::install_empty_rootfs_data_volume()?;
+
+        // 3b. persistent preference volumes (no `uboot` volume in direct builds)
+        let (mode_id, env_id, env_r_id) =
+            ubi::ensure_persist_vols_direct(&plan.base_env, "recovery")?;
+
+        // 4. loader uEnv: expanded 253 MiB mtdparts (PEB 5 -> PEB 2, atomic)
+        let backup_sha = write_backup_file(BACKUP_PATH, &current)?;
+        dev.write_eraseblock(PEB5_OFFSET as u64, &plan.peb5)
+            .map_err(|e| format!("Phase B failed writing PEB 5: {e}. PEB 2 untouched. Backup: {BACKUP_PATH}"))?;
+        dev.write_eraseblock(PEB2_OFFSET as u64, &plan.peb2)
+            .map_err(|e| format!("Phase B failed writing PEB 2: {e}. Rollback from {BACKUP_PATH}"))?;
+        unsafe { libc::sync() };
+
+        let owrt_line = match &owrt_info {
+            Some((id, sha, len)) => format!("owrt: vol {id} (dynamic, {len} B, sha256={sha})"),
+            None => "owrt: not written (upload openwrt.itb from the Web UI)".to_string(),
+        };
+        return Ok(format!(
+            "HG5382A3 direct-bootfs1 253 MiB full install complete!\n  \
+             bootfs1: vol {HG_BOOTFS1_VOL_ID} ({} B FIT, sha256={fit_sha}, readback={bootfs_sha})\n  \
+             erased MTDs: {:?}\n  removed OEM vols: {:?}\n  \
+             {owrt_line}\n  \
+             factory: vol {fac_id} (static, 64 KiB, sha256={fac_sha})\n  \
+             rootfs_data: vol {data_id} (empty dynamic, {} PEBs)\n  \
+             uboot_mode: vol {mode_id} (0x{:08x}), uboot_env: vol {env_id}, uboot_env_r: vol {env_r_id}\n  \
+             loader mtdparts: 253 MiB 3-part (loader+image+rsvd, CRC 0x{:08x} -> 0x{:08x}, backup {BACKUP_PATH}, sha256={backup_sha})\n  \
+             NO uboot volume (direct bootfs1 build: our U-Boot is bootfs1).\n",
+            uboot.len(),
+            erased_mtds,
+            removed,
+            data_pebs,
+            ubi::MODE_CUSTOM,
+            plan.old_copy0_crc,
+            plan.new_crc,
+        ));
+    }
+
     let img = image::validate_uboot_for_board(uboot, BoardProfile::FiberhomeHg5382a3)?;
+    let openwrt = openwrt.ok_or_else(|| {
+        "--install-hg-full with a plain u-boot.bin requires --openwrt <sysupgrade.itb> (only the bootfs1-FIT / direct mode can omit it)".to_string()
+    })?;
     if factory.len() != 65536 {
         return Err(format!(
             "Invalid factory.bin size ({} bytes; expected 65536 bytes)",

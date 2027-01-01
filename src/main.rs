@@ -39,6 +39,13 @@ mod linux_app {
     }
 
     #[derive(Serialize)]
+    struct DirectMessage {
+        ok: bool,
+        direct: bool,
+        message: String,
+    }
+
+    #[derive(Serialize)]
     struct ShaResponse {
         name: String,
         size: u64,
@@ -80,14 +87,14 @@ mod linux_app {
         },
         InstallHgStage1 {
             uboot: PathBuf,
-            openwrt: PathBuf,
+            openwrt: Option<PathBuf>,
             factory: PathBuf,
             trial_once: bool,
             no_reboot: bool,
         },
         InstallHgFull {
             uboot: PathBuf,
-            openwrt: PathBuf,
+            openwrt: Option<PathBuf>,
             factory: PathBuf,
             no_reboot: bool,
         },
@@ -620,6 +627,7 @@ mod linux_app {
     async fn api_flash(State(state): State<Arc<AppState>>, mut multipart: Multipart) -> Response {
         let mut upload = None;
         let mut stage1 = None;
+        let mut factory = None;
         let mut force_otp = false;
 
         loop {
@@ -643,6 +651,17 @@ mod linux_app {
                             StatusCode::BAD_REQUEST,
                             false,
                             format!("Reading uploaded u-boot.bin failed: {e}"),
+                        );
+                    }
+                },
+                Some("factory") => match field.bytes().await {
+                    Ok(data) if !data.is_empty() => factory = Some(data.to_vec()),
+                    Ok(_) => {}
+                    Err(e) => {
+                        return json_message(
+                            StatusCode::BAD_REQUEST,
+                            false,
+                            format!("Reading uploaded factory.bin failed: {e}"),
                         );
                     }
                 },
@@ -673,6 +692,67 @@ mod linux_app {
                 "Select u-boot.bin first",
             );
         };
+        // A bootfs1 FIT (ATF + our U-Boot + fdt) is the direct-bootfs1 payload: write it
+        // into the existing `bootfs1` UBI volume (needs factory.bin) instead of the
+        // chain-load install path.
+        let is_direct_fit = match bcm685xx_migration_tools::image::detect_bootfs1_fit(&upload) {
+            Ok(v) => v.is_some(),
+            Err(e) => {
+                return json_message(StatusCode::BAD_REQUEST, false, e);
+            }
+        };
+        if is_direct_fit {
+            let Some(factory) = factory.filter(|d| !d.is_empty()) else {
+                return json_message(
+                    StatusCode::BAD_REQUEST,
+                    false,
+                    "bootfs1 FIT detected: also upload factory.bin (64 KiB) - direct-bootfs1 mode needs it",
+                );
+            };
+            if BUSY
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return json_message(
+                    StatusCode::CONFLICT,
+                    false,
+                    "Another flash, rollback, or reboot operation is already running",
+                );
+            }
+            let res = tokio::task::spawn_blocking(move || {
+                // OEM Linux layout still has `ipg` -> stage-1 (keeps active rootfs1/felix1,
+                // leaves loader uEnv + 164M mtdparts alone); otherwise (OpenWrt/initramfs
+                // 253 MiB layout) do the full clean rebuild.
+                let oem_layout = mtd::discover_partitions()
+                    .map(|p| p.iter().any(|x| x.name == "ipg"))
+                    .unwrap_or(false);
+                if oem_layout {
+                    install::install_hg_stage1(&upload, None, &factory, false)
+                } else {
+                    install::install_hg_full(&upload, None, &factory)
+                }
+            })
+            .await;
+            BUSY.store(false, Ordering::Release);
+            return match res {
+                Ok(Ok(message)) => {
+                    let mut r = Json(DirectMessage {
+                        ok: true,
+                        direct: true,
+                        message,
+                    })
+                    .into_response();
+                    no_store(&mut r);
+                    r
+                }
+                Ok(Err(err)) => json_message(StatusCode::BAD_REQUEST, false, err),
+                Err(err) => json_message(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    false,
+                    format!("Direct-bootfs1 task exited unexpectedly: {err}"),
+                ),
+            };
+        }
         if BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -974,8 +1054,8 @@ mod linux_app {
                          --check                        inspect MTD/NVRAM/loader/bootflag/UBI state (read-only)\n  \
                          --dry-run [u-boot.bin]         validate image & plan without writing\n  \
                          --install <u-boot.bin>         install unified U-Boot (Web recovery + return-to-stock)\n  \
-                         --install-hg-stage1 <uboot>    (HG5382A3 OEM) safe Stage-1 install (needs --openwrt & --factory, optional --trial-once)\n  \
-                         --install-hg-full <uboot>      (HG5382A3 OpenWrt/initramfs) full 253 MiB clean rebuild (needs --openwrt & --factory)\n  \
+                         --install-hg-stage1 <uboot>    (HG5382A3 OEM) safe Stage-1 install (needs --factory; --openwrt needed unless <uboot> is a bootfs1 FIT; optional --trial-once)\n  \
+                         --install-hg-full <uboot>      (HG5382A3 OpenWrt/initramfs) full 253 MiB clean rebuild (needs --factory; --openwrt needed unless <uboot> is a bootfs1 FIT)\n  \
                          --gen-final-loader <in> <out>  (offline) generate 253 MiB 3-part HG5382A3 loader image\n  \
                          --boot-trial-once              write TRY1 cookie to uboot_mode (one-shot trial)\n  \
                          --activate                     write 0 cookie to uboot_mode (permanent custom U-Boot)\n  \
@@ -1034,26 +1114,22 @@ mod linux_app {
             return Ok(Command::Uninstall { board });
         }
         if let Some(uboot) = hg_stage1_uboot {
-            let openwrt = openwrt_path
-                .ok_or_else(|| "--install-hg-stage1 requires --openwrt <sysupgrade.itb>".to_string())?;
             let factory = factory_path
                 .ok_or_else(|| "--install-hg-stage1 requires --factory <factory.bin>".to_string())?;
             return Ok(Command::InstallHgStage1 {
                 uboot,
-                openwrt,
+                openwrt: openwrt_path,
                 factory,
                 trial_once,
                 no_reboot,
             });
         }
         if let Some(uboot) = hg_full_uboot {
-            let openwrt = openwrt_path
-                .ok_or_else(|| "--install-hg-full requires --openwrt <sysupgrade.itb>".to_string())?;
             let factory = factory_path
                 .ok_or_else(|| "--install-hg-full requires --factory <factory.bin>".to_string())?;
             return Ok(Command::InstallHgFull {
                 uboot,
-                openwrt,
+                openwrt: openwrt_path,
                 factory,
                 no_reboot,
             });
@@ -1187,11 +1263,21 @@ mod linux_app {
             } => {
                 let uboot_data = std::fs::read(&uboot)
                     .map_err(|e| format!("Reading {} failed: {e}", uboot.display()))?;
-                let owrt_data = std::fs::read(&openwrt)
-                    .map_err(|e| format!("Reading {} failed: {e}", openwrt.display()))?;
+                let owrt_data = match &openwrt {
+                    Some(p) => Some(
+                        std::fs::read(p)
+                            .map_err(|e| format!("Reading {} failed: {e}", p.display()))?,
+                    ),
+                    None => None,
+                };
                 let fac_data = std::fs::read(&factory)
                     .map_err(|e| format!("Reading {} failed: {e}", factory.display()))?;
-                let msg = install::install_hg_stage1(&uboot_data, &owrt_data, &fac_data, trial_once)?;
+                let msg = install::install_hg_stage1(
+                    &uboot_data,
+                    owrt_data.as_deref(),
+                    &fac_data,
+                    trial_once,
+                )?;
                 print!("{msg}");
                 if no_reboot {
                     println!("--no-reboot specified; reboot manually when ready.");
@@ -1210,11 +1296,16 @@ mod linux_app {
             } => {
                 let uboot_data = std::fs::read(&uboot)
                     .map_err(|e| format!("Reading {} failed: {e}", uboot.display()))?;
-                let owrt_data = std::fs::read(&openwrt)
-                    .map_err(|e| format!("Reading {} failed: {e}", openwrt.display()))?;
+                let owrt_data = match &openwrt {
+                    Some(p) => Some(
+                        std::fs::read(p)
+                            .map_err(|e| format!("Reading {} failed: {e}", p.display()))?,
+                    ),
+                    None => None,
+                };
                 let fac_data = std::fs::read(&factory)
                     .map_err(|e| format!("Reading {} failed: {e}", factory.display()))?;
-                let msg = install::install_hg_full(&uboot_data, &owrt_data, &fac_data)?;
+                let msg = install::install_hg_full(&uboot_data, owrt_data.as_deref(), &fac_data)?;
                 print!("{msg}");
                 if no_reboot {
                     println!("--no-reboot specified; reboot manually when ready.");

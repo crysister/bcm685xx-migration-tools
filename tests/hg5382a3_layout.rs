@@ -154,3 +154,29 @@ fn hg5382a3_fhbd_udp_rescue_builds_valid_shell_and_restore_images() {
     assert_eq!(&pkt[..4], b"FHBD");
     assert_eq!(pkt.len(), hg_udp_rescue::FHBD_TX_HDR_LEN + 1024);
 }
+
+#[test]
+fn hg5382a3_direct_plan_uses_expanded_partition_table_and_keeps_bootcmd() {
+    let stock = synthetic_hg_loader();
+    let (info, env0, _) = uenv::inspect_loader(&stock).expect("inspect synthetic HG loader");
+    assert_eq!(info.bootcmd, "printenv;run once;sdk boot_img");
+
+    // Upstream `hg5382a3_is_expanded()` requires >= 2 commas (3-part 253M table).
+    let plan = uenv::plan_install_direct(&stock).expect("plan direct 253M");
+    assert_eq!(plan.kind, LoaderKind::FiberhomeHg5382a3);
+    // direct build must NOT touch bootcmd (no OEM U-Boot chain any more)
+    assert_eq!(plan.new_bootcmd, info.bootcmd);
+    let mut out = stock.clone();
+    out[uenv::PEB5_OFFSET..uenv::PEB5_OFFSET + uenv::PEB_SIZE].copy_from_slice(&plan.peb5);
+    out[uenv::PEB2_OFFSET..uenv::PEB2_OFFSET + uenv::PEB_SIZE].copy_from_slice(&plan.peb2);
+    let (_, env, _) = uenv::inspect_loader(&out).expect("inspect direct loader");
+    assert_eq!(env.get(b"mtdids"), Some(uenv::HG_MTDIDS.as_bytes()));
+    assert_eq!(
+        env.get(b"mtdparts"),
+        Some(uenv::HG_MTDPARTS_EXPANDED.as_bytes())
+    );
+    // bootcmd untouched, chain vars not added
+    assert_eq!(env.get(b"bootcmd"), env0.get(b"bootcmd"));
+    assert!(env.get(b"bcm_chain").is_none());
+}
+
